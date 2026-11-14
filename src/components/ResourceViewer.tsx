@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { ResourceItem, isResourceInteractive, isPdfResource, isPptxResource } from '../types';
+import { ResourceItem, isResourceInteractive, isPdfResource, isPptxResource, isVideoResource } from '../types';
 import { getSimulationContent, generateInteractiveSimulationShell } from '../data/simulations';
 import { ErrorBoundary } from './ErrorBoundary';
 import { PdfViewer } from './PdfViewer';
 import { PptxViewer } from './PptxViewer';
+import { VideoPlayer } from './VideoPlayer';
+import { resolveVideoSource } from '../utils/videoUtils';
 import {
   X,
   Maximize2,
@@ -44,6 +46,11 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
 
   const isPdf = useMemo(() => Boolean(resource && isPdfResource(resource)), [resource]);
   const isPptx = useMemo(() => Boolean(resource && isPptxResource(resource)), [resource]);
+  const isVideo = useMemo(() => Boolean(resource && !isPdf && !isPptx && isVideoResource(resource)), [resource, isPdf, isPptx]);
+  const videoResolved = useMemo(
+    () => (resource && isVideo ? resolveVideoSource(resource, resource.videoSource) : null),
+    [resource, isVideo]
+  );
 
   const pptxActualUrl = useMemo(() => {
     if (!resource || !isPptx) return '';
@@ -68,7 +75,7 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
   }, [resource, isPptx]);
 
   // Check if resource is an interactive HTML simulation safely (unconditional Hook call)
-  const isInteractive = useMemo(() => Boolean(resource && !isPdf && !isPptx && typeof resource === 'object' && isResourceInteractive(resource)), [resource, isPdf, isPptx]);
+  const isInteractive = useMemo(() => Boolean(resource && !isPdf && !isPptx && !isVideo && typeof resource === 'object' && isResourceInteractive(resource)), [resource, isPdf, isPptx, isVideo]);
 
   // Resolve HTML code from all possible sources (unconditional Hook call):
   // 1. Direct htmlContent or html_content property
@@ -85,8 +92,8 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
       return;
     }
 
-    // PDF and PPTX files do not require HTML fetching or simulation matching
-    if (isPdf || isPptx) {
+    // PDF, PPTX, and Video files do not require HTML fetching or simulation matching
+    if (isPdf || isPptx || isVideo) {
       setIsLoading(false);
       return;
     }
@@ -170,7 +177,7 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
     }
 
     setIsLoading(false);
-  }, [resource, isOpen, isPdf, isPptx]);
+  }, [resource, isOpen, isPdf, isPptx, isVideo]);
 
   // If not open, safely return null AFTER all hooks have executed
   if (!isOpen) {
@@ -213,27 +220,29 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
     }
   };
 
-  // Determine effective HTML content for srcDoc (for simulations/HTML only, NEVER for PDFs or PPTX)
-  const resolvedHtmlContent = (!isPdf && !isPptx)
+  // Determine effective HTML content for srcDoc (for simulations/HTML only, NEVER for PDFs, PPTX, or Videos)
+  const resolvedHtmlContent = (!isPdf && !isPptx && !isVideo)
     ? (resource?.htmlContent || resource?.html_content || fetchedHtml || (resource ? getSimulationContent(resource) : null))
     : null;
 
-  const fileUrl = resource?.download_url || resource?.url || resource?.fileUrl || resource?.file_url || '';
-  const isImage = fileUrl.startsWith('https://images.unsplash.com') || /\.(png|jpg|jpeg|gif|webp|svg)($|\?)/i.test(fileUrl);
-  const isStorageOrHtmlUrl = !isPdf && !isPptx && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://') || fileUrl.startsWith('/')) && !isImage && (fileUrl.toLowerCase().includes('.html') || fileUrl.toLowerCase().includes('.htm'));
+  const fileUrl = isVideo
+    ? (resource?.url || resource?.fileUrl || resource?.file_url || resource?.download_url || '')
+    : (resource?.download_url || resource?.url || resource?.fileUrl || resource?.file_url || '');
+  const isImage = !isVideo && (fileUrl.startsWith('https://images.unsplash.com') || /\.(png|jpg|jpeg|gif|webp|svg)($|\?)/i.test(fileUrl));
+  const isStorageOrHtmlUrl = !isPdf && !isPptx && !isVideo && (fileUrl.startsWith('http://') || fileUrl.startsWith('https://') || fileUrl.startsWith('/')) && !isImage && (fileUrl.toLowerCase().includes('.html') || fileUrl.toLowerCase().includes('.htm'));
 
   // Determine whether to use srcDoc or public src URL
   let effectiveSrcDoc: string | undefined = undefined;
   let effectiveSrc: string | undefined = undefined;
 
-  if (isPdf || isPptx) {
+  if (isPdf || isPptx || isVideo) {
     effectiveSrcDoc = undefined;
     effectiveSrc = fileUrl;
   } else if (resolvedHtmlContent) {
     effectiveSrcDoc = resolvedHtmlContent;
   } else if (isStorageOrHtmlUrl) {
     effectiveSrc = fileUrl;
-  } else if (!isPdf && !isPptx && (isInteractive || resource?.type === 'simulation' || (resource?.resourceType || '').toLowerCase().includes('simulation') || (resource?.resourceType || '').includes('محاكاة') || (resource?.resourceType || '').includes('تفاعلي'))) {
+  } else if (isInteractive || resource?.type === 'simulation' || (resource?.resourceType || '').toLowerCase().includes('simulation') || (resource?.resourceType || '').includes('محاكاة') || (resource?.resourceType || '').includes('تفاعلي')) {
     effectiveSrcDoc = generateInteractiveSimulationShell(resource);
   } else {
     effectiveSrc = fileUrl;
@@ -286,17 +295,17 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
               </div>
             </div>
 
-            {/* Sandbox Security Guard Badge */}
+            {/* Sandbox / Player Security Guard Badge */}
             <div className="hidden lg:flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-950/80 border border-emerald-700/60 text-emerald-300 text-xs font-medium shrink-0">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>بيئة تشغيل تفاعلية معزولة وآمنة (Sandboxed)</span>
+              <span>{isVideo ? 'مشغل الفيديو التعليمي المعتمد' : 'بيئة تشغيل تفاعلية معزولة وآمنة (Sandboxed)'}</span>
             </div>
 
             {/* Action Toolbar */}
             <div className="flex items-center gap-1 sm:gap-2 shrink-0">
               <button
                 onClick={handleReload}
-                title="إعادة تشغيل المحاكاة"
+                title={isVideo ? 'إعادة تحميل الفيديو' : 'إعادة تشغيل المحاكاة'}
                 className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer"
               >
                 <RotateCw className="w-4 h-4" />
@@ -314,10 +323,10 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
                 </a>
               )}
 
-              {resource?.allowDownload !== false && (
+              {resource?.allowDownload !== false && (!isVideo || videoResolved?.isDownloadable) && (
                 <button
                   onClick={() => downloadResource(resource)}
-                  title="تحميل المورد"
+                  title={isVideo ? 'تحميل الفيديو' : 'تحميل المورد'}
                   className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
@@ -385,6 +394,19 @@ export const ResourceViewer: React.FC<ResourceViewerProps> = ({
                     <span>تنزيل المورد</span>
                   </button>
                 )}
+              </div>
+            ) : isVideo ? (
+              <div className="flex-1 flex items-center justify-center p-3 sm:p-6 bg-slate-950 overflow-y-auto">
+                <VideoPlayer
+                  key={`${resource.id}-${iframeKey}`}
+                  url={videoResolved?.originalUrl || fileUrl}
+                  title={safeTitle}
+                  posterUrl={resource?.thumbnailUrl}
+                  videoSource={resource?.videoSource}
+                  allowDownload={resource?.allowDownload !== false && Boolean(videoResolved?.isDownloadable)}
+                  onDownload={() => downloadResource(resource)}
+                  className="w-full max-w-5xl mx-auto shadow-2xl"
+                />
               </div>
             ) : (
               <>

@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useResources } from '../context/ResourceContext';
 import { useAuth, isAuthorizedAdmin } from '../context/AuthContext';
 import { GRADES, SUBJECTS, RESOURCE_TYPES } from '../data/initialData';
-import { UserRole, isAdminRole, getRoleArabicLabel, GradeItem, SubjectItem, UnitItem, TopicItem, CurriculumItem, ResourceItem, isResourceInteractive } from '../types';
+import { UserRole, isAdminRole, getRoleArabicLabel, GradeItem, SubjectItem, UnitItem, TopicItem, CurriculumItem, ResourceItem, isResourceInteractive, isVideoResource } from '../types';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
   ShieldCheck,
@@ -1004,11 +1004,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 </button>
                               )}
 
-                              {/* 3. Launch Simulation if Interactive */}
-                              {isInteractive && onLaunch && (
+                              {/* 3. Launch Simulation or Video */}
+                              {(isInteractive || isVideoResource(res)) && onLaunch && (
                                 <button
                                   onClick={() => onLaunch(res)}
-                                  title="تشغيل المحاكاة"
+                                  title={isVideoResource(res) ? 'عرض الفيديو' : 'تشغيل المحاكاة'}
                                   className="p-1.5 rounded-lg bg-sky-500 text-white hover:bg-sky-600 transition-colors cursor-pointer shadow-2xs"
                                 >
                                   <Play className="w-3.5 h-3.5 fill-white" />
@@ -3042,7 +3042,15 @@ CREATE POLICY "Authenticated users can delete resources" ON public.resources FOR
                 <div className="flex-1">
                   <h4 className="font-bold text-slate-800">4. الجاهزية التقنية وسلامة بيئة التشغيل الآمنة</h4>
                   <p className="text-slate-500 mt-0.5">
-                    نوع العرض: <span className="font-semibold text-slate-700">{qualityChecklistResource.previewType === 'html' ? 'محاكاة تفاعلية (HTML Sandbox)' : 'مستند/ملف'}</span> • 
+                    نوع العرض: <span className="font-semibold text-slate-700">
+                      {qualityChecklistResource.previewType === 'video'
+                        ? 'فيديو تعليمي (Video Player)'
+                        : qualityChecklistResource.previewType === 'html'
+                        ? 'محاكاة تفاعلية (HTML Sandbox)'
+                        : qualityChecklistResource.previewType === 'presentation'
+                        ? 'عرض تقديمي (PowerPoint)'
+                        : 'مستند/ملف'}
+                    </span> • 
                     إتاحة المعاينة: <span className="font-semibold text-slate-700">{qualityChecklistResource.allowPreview !== false ? 'مفعلة' : 'غير مفعلة'}</span> • 
                     إتاحة التنزيل: <span className="font-semibold text-slate-700">{qualityChecklistResource.allowDownload !== false ? 'مفعلة' : 'غير مفعلة'}</span>
                   </p>

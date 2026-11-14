@@ -3,10 +3,18 @@ import JSZip from 'jszip';
 import { useAuth } from '../context/AuthContext';
 import { useResources, getLastCreateError } from '../context/ResourceContext';
 import { GRADES, SUBJECTS, RESOURCE_TYPES } from '../data/initialData';
-import { ResourceItem, SupportingFile, PreviewType, ResourceStatus, isPdfResource, isPptxResource } from '../types';
+import { ResourceItem, SupportingFile, PreviewType, ResourceStatus, isPdfResource, isPptxResource, isVideoResource, VideoSourceType } from '../types';
 import { uploadResourceFile, deleteResourceFile } from '../services/supabaseStorageService';
 import { generateUuid, isValidUuid } from '../services/supabaseResourceService';
 import { ErrorBoundary } from './ErrorBoundary';
+import { VideoPlayer } from './VideoPlayer';
+import {
+  validateVideoFile,
+  resolveVideoSource,
+  captureVideoThumbnailFile,
+  getYouTubeThumbnailUrl,
+  parseYouTubeVideoId
+} from '../utils/videoUtils';
 import {
   X,
   UploadCloud,
@@ -35,7 +43,15 @@ import {
   BookOpen,
   Award,
   Maximize2,
-  Loader2
+  Loader2,
+  Video,
+  Link2,
+  Youtube,
+  Globe,
+  Play,
+  RefreshCw,
+  Film,
+  Camera
 } from 'lucide-react';
 
 interface InsertResourceModalProps {
@@ -118,6 +134,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
   const safeTopics = Array.isArray(topics) ? topics : [];
 
   const fileInputId = useId();
+  const videoUploadInputId = useId();
   const coverImageInputId = useId();
   const supportingFileInputId = useId();
 
@@ -142,11 +159,20 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
   const [conceptInput, setConceptInput] = useState('');
   const [scientificConcepts, setScientificConcepts] = useState<string[]>([]);
 
-  // STEP 2: ملفات المورد
+  // STEP 2: ملفات المورد + الفيديو التعليمي
   const [resourceId, setResourceId] = useState<string>(() => generateUuid());
   const [uploadedFileUrl, setUploadedFileUrl] = useState<string | undefined>(undefined);
   const [uploadedStoragePath, setUploadedStoragePath] = useState<string | undefined>(undefined);
+  const [uploadedFileSignature, setUploadedFileSignature] = useState<string | null>(null);
   const [isNewlyUploadedFile, setIsNewlyUploadedFile] = useState<boolean>(false);
+  const [videoSource, setVideoSource] = useState<VideoSourceType>('upload');
+  const [videoUrlInput, setVideoUrlInput] = useState<string>('');
+  const [videoDuration, setVideoDuration] = useState<string>('');
+  const [hasCustomCover, setHasCustomCover] = useState<boolean>(false);
+  const [uploadedCoverUrl, setUploadedCoverUrl] = useState<string | undefined>(undefined);
+  const [uploadedCoverSignature, setUploadedCoverSignature] = useState<string | null>(null);
+  const [isCapturingThumb, setIsCapturingThumb] = useState<boolean>(false);
+  const [showVideoPreview, setShowVideoPreview] = useState<boolean>(false);
   const [thumbnailUrl, setThumbnailUrl] = useState('https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80');
   const [selectedCoverFile, setSelectedCoverFile] = useState<File | null>(null);
   const [fileName, setFileName] = useState('');
@@ -161,6 +187,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
   // Upload & Validation States
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState('');
   const [isZipValidated, setIsZipValidated] = useState(false);
   const [zipValidationDetails, setZipValidationDetails] = useState<{
     fileCount: number;
@@ -173,6 +200,44 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
 
   // Live Interactive Preview in modal
   const [showLivePreview, setShowLivePreview] = useState(false);
+
+  const isUploadInFlightRef = React.useRef(false);
+  const uploadAbortControllerRef = React.useRef<AbortController | null>(null);
+  const lastBlobThumbnailRef = React.useRef<string | null>(null);
+
+  useEffect(() => {
+    const prevBlob = lastBlobThumbnailRef.current;
+    if (prevBlob && prevBlob !== thumbnailUrl && prevBlob.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(prevBlob);
+      } catch {
+        // Ignore revoke failures
+      }
+    }
+    lastBlobThumbnailRef.current = thumbnailUrl && thumbnailUrl.startsWith('blob:') ? thumbnailUrl : null;
+  }, [thumbnailUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (lastBlobThumbnailRef.current && lastBlobThumbnailRef.current.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(lastBlobThumbnailRef.current);
+        } catch {
+          // Ignore revoke failures
+        }
+      }
+    };
+  }, []);
+
+  const getFileSignature = (f: File) => `${f.name}:${f.size}:${f.lastModified}`;
+  const isVideoMode =
+    resourceType === 'فيديو تعليمي' ||
+    resourceType.toLowerCase().includes('فيديو') ||
+    resourceType.toLowerCase().includes('video');
+  const isCurrentVideoDownloadable =
+    !isVideoMode ||
+    videoSource === 'upload' ||
+    Boolean(videoUrlInput && resolveVideoSource(videoUrlInput, videoSource).isDownloadable);
 
   // Duplicate resource detection state (Requirement #9)
   const [potentialDuplicates, setPotentialDuplicates] = useState<ResourceItem[]>([]);
@@ -218,9 +283,40 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
     // or when the targeted resourceToEdit identity explicitly changes.
     if (isJustOpening || hasResourceChanged) {
       if (resourceToEdit) {
+        const editingIsVideo = isVideoResource(resourceToEdit);
+        const existingUrl = resourceToEdit.url || resourceToEdit.fileUrl || resourceToEdit.download_url || '';
+        const resolvedExistingVideo = editingIsVideo
+          ? resolveVideoSource(resourceToEdit, resourceToEdit.videoSource)
+          : null;
+        const detectedSource: VideoSourceType = editingIsVideo
+          ? (resourceToEdit.videoSource ||
+              (resolvedExistingVideo && resolvedExistingVideo.sourceType !== 'unsupported' && resolvedExistingVideo.sourceType !== 'invalid'
+                ? resolvedExistingVideo.sourceType
+                : 'direct'))
+          : 'upload';
+
         setResourceId(resourceToEdit.id);
-        setUploadedFileUrl(resourceToEdit.fileUrl || resourceToEdit.url);
+        setUploadedFileUrl(
+          editingIsVideo
+            ? (detectedSource === 'upload' ? existingUrl : undefined)
+            : (resourceToEdit.fileUrl || resourceToEdit.url)
+        );
         setUploadedStoragePath(resourceToEdit.file_path);
+        setUploadedFileSignature(null);
+        setVideoSource(detectedSource);
+        setVideoUrlInput(editingIsVideo && detectedSource !== 'upload' ? existingUrl : '');
+        setVideoDuration(resourceToEdit.videoDuration || '');
+        const existingThumb = resourceToEdit.thumbnailUrl || (resourceToEdit as any).thumbnail_url || (resourceToEdit as any).image_url || '';
+        const isDefaultOrAutoThumb =
+          !existingThumb ||
+          existingThumb.includes('images.unsplash.com') ||
+          existingThumb.includes('i.ytimg.com/vi/');
+        setHasCustomCover(!isDefaultOrAutoThumb);
+        setUploadedCoverUrl(undefined);
+        setUploadedCoverSignature(null);
+        setShowVideoPreview(false);
+        setUploadStatusText('');
+        setUploadProgress(0);
         setTitle(resourceToEdit.title || '');
         setAuthor(resourceToEdit.authorName || (resourceToEdit as any).author_name || (resourceToEdit as any).author || user?.displayName || '');
         setDescription(resourceToEdit.description || '');
@@ -229,13 +325,13 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         setCurriculum(resourceToEdit.curriculum || 'سلطنة عمان - كامبريدج');
         setUnit(resourceToEdit.unit || '');
         setTopic(resourceToEdit.topic || '');
-        setResourceType(resourceToEdit.resourceType || resourceToEdit.type || 'محاكاة');
+        setResourceType(editingIsVideo ? 'فيديو تعليمي' : (resourceToEdit.resourceType || resourceToEdit.type || 'محاكاة'));
         setCategory(resourceToEdit.category || 'تجربة واستقصاء علمي');
         setTags(Array.isArray(resourceToEdit.tags) ? resourceToEdit.tags.filter(t => typeof t === 'string' && t.trim().length > 0) : ['علوم', 'تفاعلي']);
         setEducationalObjectives(Array.isArray(resourceToEdit.educationalObjectives) ? resourceToEdit.educationalObjectives.filter(Boolean) : []);
         setScientificConcepts(Array.isArray(resourceToEdit.scientificConcepts) ? resourceToEdit.scientificConcepts.filter(Boolean) : []);
         setThumbnailUrl(resourceToEdit.thumbnailUrl || (resourceToEdit as any).thumbnail_url || (resourceToEdit as any).image_url || 'https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80');
-        setHtmlContent(resourceToEdit.htmlContent || resourceToEdit.html_content || '');
+        setHtmlContent(editingIsVideo ? '' : (resourceToEdit.htmlContent || resourceToEdit.html_content || ''));
         setFileName(resourceToEdit.fileName || '');
         setFileSize(resourceToEdit.fileSize || '');
         setFileType(resourceToEdit.fileType || '');
@@ -259,7 +355,17 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         setResourceId(generateUuid());
         setUploadedFileUrl(undefined);
         setUploadedStoragePath(undefined);
+        setUploadedFileSignature(null);
         setIsNewlyUploadedFile(false);
+        setVideoSource('upload');
+        setVideoUrlInput('');
+        setVideoDuration('');
+        setHasCustomCover(false);
+        setUploadedCoverUrl(undefined);
+        setUploadedCoverSignature(null);
+        setShowVideoPreview(false);
+        setUploadStatusText('');
+        setUploadProgress(0);
         setTitle('');
         setAuthor(user?.displayName || '');
         setDescription('');
@@ -373,6 +479,9 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       return;
     }
     setSelectedCoverFile(file);
+    setHasCustomCover(true);
+    setUploadedCoverUrl(undefined);
+    setUploadedCoverSignature(null);
     try {
       const previewUrl = URL.createObjectURL(file);
       setThumbnailUrl(previewUrl);
@@ -386,6 +495,153 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       reader.readAsDataURL(file);
     }
     showToast('تم تحديد صورة الغلاف، وسيتم رفعها وحفظها في التخزين السحابي عند الحفظ', 'info');
+  };
+
+  /**
+   * Captures a poster thumbnail frame from the selected video file or direct video URL.
+   */
+  const handleAutoCaptureVideoThumbnail = async (source: File | string, silentIfFail = false) => {
+    setIsCapturingThumb(true);
+    try {
+      const captured = await captureVideoThumbnailFile(source, title || fileName || 'video_cover');
+      if (captured) {
+        setSelectedCoverFile(captured.file);
+        setUploadedCoverUrl(undefined);
+        setUploadedCoverSignature(null);
+        setThumbnailUrl(captured.previewUrl);
+        setHasCustomCover(false);
+        showToast('تم التقاط صورة مصغرة تلقائياً من الفيديو بنجاح', 'success');
+      } else if (!silentIfFail) {
+        showToast('تعذر التقاط إطار تلقائي من الفيديو (قد تمنع قيود المصدر الخارجي ذلك). يمكنك رفع صورة غلاف يدوياً.', 'warning');
+      }
+    } finally {
+      setIsCapturingThumb(false);
+    }
+  };
+
+  /**
+   * Dedicated Video Upload Engine with MP4/WebM strict validation, real upload progress,
+   * frame thumbnail extraction, network error handling, and retry deduplication.
+   */
+  const performVideoFileUpload = async (file: File) => {
+    if (isUploadInFlightRef.current) return;
+
+    const sig = getFileSignature(file);
+    if (uploadedFileUrl && uploadedFileSignature === sig) {
+      setIsUploading(false);
+      setUploadProgress(100);
+      setUploadStatusText('ملف الفيديو مرفوع مسبقاً وجاهز للحفظ دون إعادة رفع.');
+      return;
+    }
+
+    const activeResId = resourceToEdit?.id || resourceId;
+    const targetUserId = user?.id || (user as any)?.uid || undefined;
+
+    isUploadInFlightRef.current = true;
+    const controller = new AbortController();
+    uploadAbortControllerRef.current = controller;
+
+    setIsUploading(true);
+    setUploadProgress(1);
+    setUploadStatusText('جارٍ رفع الفيديو إلى التخزين السحابي...');
+    setValidationError('');
+
+    try {
+      const uploadRes = await uploadResourceFile(
+        file,
+        file.name,
+        activeResId,
+        targetUserId,
+        file.type || (file.name.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4'),
+        {
+          onProgress: (pct) => {
+            setUploadProgress(pct);
+            setUploadStatusText(pct >= 100 ? 'اكتمل نقل البيانات، جارٍ التوثيق...' : `جارٍ رفع الفيديو... ${pct}%`);
+          },
+          signal: controller.signal
+        }
+      );
+
+      if (uploadRes.success && uploadRes.publicUrl) {
+        setUploadedFileUrl(uploadRes.publicUrl);
+        setUploadedStoragePath(uploadRes.storagePath);
+        setUploadedFileSignature(sig);
+        setIsNewlyUploadedFile(true);
+        setUploadProgress(100);
+        setUploadStatusText('تم رفع ملف الفيديو وحفظه في التخزين السحابي بنجاح.');
+        showToast(`تم رفع الفيديو (${file.name}) بنجاح إلى التخزين السحابي`, 'success');
+      } else {
+        setUploadProgress(0);
+        setUploadStatusText('فشل رفع الفيديو. يمكنك إعادة المحاولة.');
+        setValidationError(uploadRes.error || 'تعذر رفع ملف الفيديو إلى التخزين السحابي.');
+      }
+    } catch (err: unknown) {
+      setUploadProgress(0);
+      setUploadStatusText('حدث خطأ في الشبكة أثناء رفع الفيديو.');
+      const msg = err instanceof Error ? err.message : String(err);
+      setValidationError(`تعذر إكمال رفع الفيديو: ${msg}`);
+    } finally {
+      isUploadInFlightRef.current = false;
+      uploadAbortControllerRef.current = null;
+      setIsUploading(false);
+    }
+  };
+
+  const handleVideoFileSelection = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setValidationError('');
+    const check = validateVideoFile(file);
+    if (!check.valid) {
+      setValidationError(check.error || 'ملف الفيديو غير مدعوم.');
+      return;
+    }
+
+    const sig = getFileSignature(file);
+    setSelectedFile(file);
+    setFileName(file.name);
+    setFileSize((file.size / (1024 * 1024)).toFixed(2) + ' MB');
+    setFileType(check.extension || '.mp4');
+    setHtmlContent('');
+    setResourceType('فيديو تعليمي');
+    setVideoSource('upload');
+
+    if (uploadedFileSignature !== sig) {
+      setUploadedFileUrl(undefined);
+      setUploadedStoragePath(undefined);
+      setUploadedFileSignature(null);
+    }
+
+    if (!hasCustomCover) {
+      void handleAutoCaptureVideoThumbnail(file, true);
+    }
+
+    await performVideoFileUpload(file);
+  };
+
+  const handleCancelActiveUpload = () => {
+    if (uploadAbortControllerRef.current) {
+      uploadAbortControllerRef.current.abort();
+      uploadAbortControllerRef.current = null;
+    }
+    isUploadInFlightRef.current = false;
+    setIsUploading(false);
+    setUploadProgress(0);
+    setUploadStatusText('تم إلغاء عملية الرفع.');
+  };
+
+  const handleVideoUrlChange = (val: string) => {
+    setVideoUrlInput(val);
+    setValidationError('');
+    if (!hasCustomCover) {
+      const ytId = parseYouTubeVideoId(val);
+      if (ytId) {
+        setThumbnailUrl(getYouTubeThumbnailUrl(ytId));
+        setSelectedCoverFile(null);
+      }
+    }
   };
 
   /**
@@ -588,6 +844,27 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         else if (ext === '.png' || ext === '.jpg' || ext === '.jpeg') setResourceType('صورة تعليمية');
       }
 
+      // Check if an MP4/WebM video was picked inside the general uploader -> enforce strict video upload flow
+      if (ext === '.mp4' || ext === '.webm') {
+        const check = validateVideoFile(file);
+        if (!check.valid) {
+          setIsUploading(false);
+          setUploadProgress(0);
+          setValidationError(check.error || 'ملف الفيديو غير مدعوم.');
+          return;
+        }
+        setIsUploading(false);
+        setResourceType('فيديو تعليمي');
+        setVideoSource('upload');
+        setHtmlContent('');
+        if (!hasCustomCover) {
+          void handleAutoCaptureVideoThumbnail(file, true);
+        }
+        await performVideoFileUpload(file);
+        setCurrentStep(2);
+        return;
+      }
+
       // Upload file directly to Supabase Storage bucket 'educational-resources'
       setUploadProgress(70);
       const activeResId = resourceToEdit?.id || resourceId;
@@ -598,12 +875,16 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         file.name,
         activeResId,
         targetUserId,
-        file.type
+        file.type,
+        {
+          onProgress: (pct) => setUploadProgress(pct)
+        }
       );
 
       if (uploadRes.success && uploadRes.publicUrl) {
         setUploadedFileUrl(uploadRes.publicUrl);
         setUploadedStoragePath(uploadRes.storagePath);
+        setUploadedFileSignature(getFileSignature(file));
         setIsNewlyUploadedFile(true);
         setUploadProgress(100);
         setIsUploading(false);
@@ -787,6 +1068,28 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       setValidationError('');
       setCurrentStep(2);
     } else if (currentStep === 2) {
+      if (isUploading) {
+        setValidationError('يرجى الانتظار حتى يكتمل رفع الفيديو إلى التخزين السحابي.');
+        return;
+      }
+      if (isVideoMode) {
+        if (videoSource === 'upload') {
+          if (!uploadedFileUrl && !selectedFile) {
+            setValidationError('يرجى رفع ملف فيديو بصيغة MP4 أو WebM من جهازك أولاً.');
+            return;
+          }
+          if (selectedFile && !uploadedFileUrl) {
+            setValidationError('لم يكتمل رفع الفيديو بعد. يرجى الضغط على "إعادة محاولة الرفع" قبل المتابعة.');
+            return;
+          }
+        } else {
+          const check = resolveVideoSource(videoUrlInput, videoSource);
+          if (!check.valid) {
+            setValidationError(check.error || 'يرجى إدخال رابط فيديو صالح.');
+            return;
+          }
+        }
+      }
       setValidationError('');
       setCurrentStep(3);
     } else if (currentStep === 3) {
@@ -838,75 +1141,150 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
     const authorId = (resourceToEdit?.authorId && isValidUuid(resourceToEdit.authorId)) ? resourceToEdit.authorId : user.id;
     const currentUserId = user.id;
 
-    const isPdf = isPdfResource({
+    const isVideo = isVideoMode;
+    const isPdf = !isVideo && (isPdfResource({
       type: resourceType,
       resourceType,
       fileType,
       fileName,
       title: safeTitle,
       url: uploadedFileUrl
-    }) || Boolean(selectedFile && selectedFile.name.toLowerCase().endsWith('.pdf'));
+    }) || Boolean(selectedFile && selectedFile.name.toLowerCase().endsWith('.pdf')));
 
-    const isPptx = isPptxResource({
+    const isPptx = !isVideo && (isPptxResource({
       type: resourceType,
       resourceType,
       fileType,
       fileName,
       title: safeTitle,
       url: uploadedFileUrl
-    }) || Boolean(selectedFile && (selectedFile.name.toLowerCase().endsWith('.pptx') || selectedFile.name.toLowerCase().endsWith('.ppt')));
+    }) || Boolean(selectedFile && (selectedFile.name.toLowerCase().endsWith('.pptx') || selectedFile.name.toLowerCase().endsWith('.ppt'))));
 
-    const finalHtml = (isPdf || isPptx) ? undefined : (htmlContent || undefined);
-    const finalFileUrl = (isPdf || isPptx)
+    // Resolve target resource ID for storage paths (reused on retry to prevent duplicate objects)
+    const targetResourceId = resourceToEdit?.id || (isValidUuid(resourceId) ? resourceId : generateUuid());
+
+    if (isUploading) {
+      setValidationError('يرجى الانتظار حتى يكتمل رفع الملف الحالي.');
+      return;
+    }
+
+    // Validate Video Source before any uploads/DB writes
+    let resolvedVideoUrl: string | undefined = undefined;
+    let resolvedVideoDownloadable = false;
+    let resolvedVideoMime: string | undefined = undefined;
+    let resolvedYoutubeThumb: string | undefined = undefined;
+
+    if (isVideo) {
+      if (videoSource === 'upload') {
+        if (!uploadedFileUrl && !selectedFile) {
+          setValidationError('يرجى اختيار ورفع ملف فيديو بصيغة MP4 أو WebM قبل الحفظ.');
+          setCurrentStep(2);
+          return;
+        }
+        if (selectedFile) {
+          const check = validateVideoFile(selectedFile);
+          if (!check.valid) {
+            setValidationError(check.error || 'ملف الفيديو المختار غير مدعوم.');
+            setCurrentStep(2);
+            return;
+          }
+          resolvedVideoMime = check.extension || '.mp4';
+        }
+        if (uploadedFileUrl) {
+          resolvedVideoUrl = uploadedFileUrl;
+          resolvedVideoDownloadable = true;
+        }
+      } else {
+        const resolved = resolveVideoSource(videoUrlInput, videoSource);
+        if (!resolved.valid) {
+          setValidationError(resolved.error || 'رابط الفيديو غير صالح أو غير مدعوم.');
+          setCurrentStep(2);
+          return;
+        }
+        resolvedVideoUrl = resolved.originalUrl;
+        resolvedVideoDownloadable = resolved.isDownloadable;
+        resolvedVideoMime = resolved.mimeType === 'video/webm' ? '.webm' : resolved.isDownloadable ? '.mp4' : 'video';
+        resolvedYoutubeThumb = resolved.autoThumbnailUrl;
+      }
+    }
+
+    const finalHtml = (isPdf || isPptx || isVideo) ? undefined : (htmlContent || undefined);
+    const finalFileUrl = isVideo
+      ? resolvedVideoUrl
+      : (isPdf || isPptx)
       ? (uploadedFileUrl || resourceToEdit?.fileUrl || undefined)
       : (finalHtml ? `data:text/html;charset=utf-8,${encodeURIComponent(finalHtml)}` : (resourceToEdit?.fileUrl || undefined));
 
-    // Resolve target resource ID for storage paths
-    const targetResourceId = resourceToEdit?.id || (isValidUuid(resourceId) ? resourceId : generateUuid());
-
     // Resolve cover image:
-    // 1. If a new cover image file was chosen, upload to Supabase Storage in educational-resources
-    // 2. If editing and no new file was chosen, preserve the existing cover image URL
-    // 3. Otherwise, use valid HTTPS URL from state or default image (NEVER store Base64 in DB)
+    // 1. If a new cover image file was chosen and not yet uploaded in this modal session, upload once to Storage
+    // 2. If editing and no new file was chosen, preserve existing cover URL
+    // 3. For YouTube videos without custom cover, use YouTube auto-thumbnail
     let finalCoverUrl = resourceToEdit
       ? (resourceToEdit.thumbnailUrl || (resourceToEdit as any)?.thumbnail_url || (resourceToEdit as any)?.image_url || 'https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80')
-      : (thumbnailUrl && !thumbnailUrl.startsWith('blob:') && !thumbnailUrl.startsWith('data:') && thumbnailUrl.startsWith('http') ? thumbnailUrl.trim() : 'https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80');
+      : (thumbnailUrl && !thumbnailUrl.startsWith('blob:') && !thumbnailUrl.startsWith('data:') && thumbnailUrl.startsWith('http')
+          ? thumbnailUrl.trim()
+          : resolvedYoutubeThumb || 'https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80');
+
+    setIsSubmitting(true);
 
     if (selectedCoverFile) {
-      const ext = '.' + (selectedCoverFile.name.split('.').pop()?.toLowerCase() || 'jpg');
-      const safeCoverName = `cover_${Date.now()}${ext}`;
-      const coverUploadRes = await uploadResourceFile(
-        selectedCoverFile,
-        safeCoverName,
-        targetResourceId,
-        user?.id,
-        selectedCoverFile.type
-      );
-
-      if (coverUploadRes.success && coverUploadRes.publicUrl) {
-        finalCoverUrl = coverUploadRes.publicUrl;
+      const coverSig = getFileSignature(selectedCoverFile);
+      if (uploadedCoverUrl && uploadedCoverSignature === coverSig) {
+        finalCoverUrl = uploadedCoverUrl;
       } else {
-        setIsSubmitting(false);
-        setValidationError(`فشل رفع صورة الغلاف إلى التخزين السحابي: ${coverUploadRes.error || 'خطأ غير معروف في رفع الصورة'}`);
-        return;
+        const ext = '.' + (selectedCoverFile.name.split('.').pop()?.toLowerCase() || 'jpg');
+        const safeCoverName = `cover_${Date.now()}${ext}`;
+        const coverUploadRes = await uploadResourceFile(
+          selectedCoverFile,
+          safeCoverName,
+          targetResourceId,
+          user?.id,
+          selectedCoverFile.type
+        );
+
+        if (coverUploadRes.success && coverUploadRes.publicUrl) {
+          finalCoverUrl = coverUploadRes.publicUrl;
+          setUploadedCoverUrl(coverUploadRes.publicUrl);
+          setUploadedCoverSignature(coverSig);
+        } else {
+          setIsSubmitting(false);
+          setValidationError(`فشل رفع صورة الغلاف إلى التخزين السحابي: ${coverUploadRes.error || 'خطأ غير معروف في رفع الصورة'}`);
+          return;
+        }
       }
     } else if (thumbnailUrl && !thumbnailUrl.startsWith('blob:') && !thumbnailUrl.startsWith('data:') && thumbnailUrl.startsWith('http')) {
       finalCoverUrl = thumbnailUrl.trim();
     }
 
-    const safeFileName = isPdf
+    const safeFileName = isVideo
+      ? (videoSource === 'upload' ? (fileName || selectedFile?.name || `${safeTitle}${resolvedVideoMime || '.mp4'}`) : safeTitle)
+      : isPdf
       ? (fileName && fileName.toLowerCase().endsWith('.pdf') ? fileName : (selectedFile?.name || (safeTitle.toLowerCase().endsWith('.pdf') ? safeTitle : `${safeTitle}.pdf`)))
       : isPptx
       ? (fileName && (fileName.toLowerCase().endsWith('.pptx') || fileName.toLowerCase().endsWith('.ppt')) ? fileName : (selectedFile?.name || (safeTitle.toLowerCase().endsWith('.pptx') || safeTitle.toLowerCase().endsWith('.ppt') ? safeTitle : `${safeTitle}.pptx`)))
       : (fileName || `${safeTitle}.html`);
-    const safeFileType = isPdf ? '.pdf' : isPptx ? (safeFileName.toLowerCase().endsWith('.ppt') ? '.ppt' : '.pptx') : (fileType || (finalHtml ? '.html' : undefined));
-    const safeResourceType = isPdf && (resourceType === 'محاكاة' || !resourceType)
+    const safeFileType = isVideo
+      ? (resolvedVideoMime || fileType || 'video')
+      : isPdf
+      ? '.pdf'
+      : isPptx
+      ? (safeFileName.toLowerCase().endsWith('.ppt') ? '.ppt' : '.pptx')
+      : (fileType || (finalHtml ? '.html' : undefined));
+    const safeResourceType = isVideo
+      ? 'فيديو تعليمي'
+      : isPdf && (resourceType === 'محاكاة' || !resourceType)
       ? 'ملف PDF'
       : isPptx && (resourceType === 'محاكاة' || !resourceType)
       ? 'عرض تقديمي'
       : (resourceType || 'محاكاة');
-    const safePreviewType: PreviewType = isPdf ? 'document' : isPptx ? 'presentation' : (((finalHtml || (resourceType && (resourceType.includes('محاكاة') || resourceType.includes('تفاعلي') || resourceType.toLowerCase().includes('simulation'))) || fileType === '.html') ? 'html' : 'document') as PreviewType);
-    const effectiveCategory = category || (isPdf ? 'مستند وورقة عمل' : isPptx ? 'عرض تقديمي وتوضيح مرئي' : 'تجربة واستقصاء علمي');
+    const safePreviewType: PreviewType = isVideo
+      ? 'video'
+      : isPdf
+      ? 'document'
+      : isPptx
+      ? 'presentation'
+      : (((finalHtml || (resourceType && (resourceType.includes('محاكاة') || resourceType.includes('تفاعلي') || resourceType.toLowerCase().includes('simulation'))) || fileType === '.html') ? 'html' : 'document') as PreviewType);
+    const effectiveCategory = category || (isVideo ? 'عرض وشرح تعليمي' : isPdf ? 'مستند وورقة عمل' : isPptx ? 'عرض تقديمي وتوضيح مرئي' : 'تجربة واستقصاء علمي');
 
     const resourceDataRecord = {
       title: safeTitle,
@@ -938,18 +1316,20 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       thumbnail_url: finalCoverUrl,
       image_url: finalCoverUrl,
       fileName: safeFileName,
-      fileSize: fileSize || (isPdf ? '1.5 MB' : '1.0 MB'),
+      fileSize: fileSize || (isVideo ? (videoSource === 'upload' ? 'MP4/WebM' : 'بث فيديو') : isPdf ? '1.5 MB' : '1.0 MB'),
       fileType: safeFileType,
       fileUrl: finalFileUrl,
       file_url: finalFileUrl,
       url: finalFileUrl,
-      download_url: (isPdf || isPptx) ? finalFileUrl : undefined,
+      download_url: isVideo ? (resolvedVideoDownloadable ? finalFileUrl : undefined) : ((isPdf || isPptx) ? finalFileUrl : undefined),
       htmlContent: finalHtml,
       html_content: finalHtml,
+      videoSource: isVideo ? videoSource : undefined,
+      videoDuration: isVideo && videoDuration.trim() ? videoDuration.trim() : undefined,
       supportingFiles: Array.isArray(supportingFiles) ? supportingFiles : [],
       version: version || 'الإصدار 1.0',
       usageRights: usageRights || 'جميع الحقوق محفوظة لمدرسة محلاح للبنات (5–12)',
-      allowDownload: allowDownload ?? true,
+      allowDownload: isVideo ? (resolvedVideoDownloadable ? (allowDownload ?? true) : false) : (allowDownload ?? true),
       allowPreview: allowPreview ?? true,
       usageContext: usageContext || 'استخدام مخبري وتطبيقي',
       executionTime: executionTime || '45 دقيقة (حصة دراسية)',
@@ -962,36 +1342,43 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         ? 'pending'
         : (resourceToEdit.status === 'needs_revision' ? 'needs_revision' : finalStatus);
 
-      setIsSubmitting(true);
       try {
-        let finalUploadedUrl = uploadedFileUrl || resourceDataRecord.fileUrl;
+        let finalUploadedUrl = isVideo && videoSource !== 'upload' ? resolvedVideoUrl : (uploadedFileUrl || resourceDataRecord.fileUrl);
         let finalStoragePath: string | undefined = uploadedStoragePath || resourceToEdit.file_path;
 
-        // If user selected a new file during edit and not yet uploaded, upload to Supabase Storage
-        if (selectedFile && !uploadedFileUrl) {
-          const uploadRes = await uploadResourceFile(
-            selectedFile,
-            selectedFile.name,
-            resourceToEdit.id,
-            user?.id,
-            selectedFile.type
-          );
-          if (uploadRes.success && uploadRes.publicUrl) {
-            finalUploadedUrl = uploadRes.publicUrl;
-            finalStoragePath = uploadRes.storagePath;
-          } else {
-            setValidationError(`فشل رفع الملف إلى التخزين السحابي: ${uploadRes.error || 'خطأ غير معروف في الرفع'}`);
-            setIsSubmitting(false);
-            return;
+        // If user selected a new file during edit and not yet uploaded (deduplicated by file signature), upload now
+        if (selectedFile && (!isVideo || videoSource === 'upload')) {
+          const sig = getFileSignature(selectedFile);
+          if (!uploadedFileUrl || uploadedFileSignature !== sig) {
+            const uploadRes = await uploadResourceFile(
+              selectedFile,
+              selectedFile.name,
+              resourceToEdit.id,
+              user?.id,
+              selectedFile.type,
+              { onProgress: (pct) => setUploadProgress(pct) }
+            );
+            if (uploadRes.success && uploadRes.publicUrl) {
+              finalUploadedUrl = uploadRes.publicUrl;
+              finalStoragePath = uploadRes.storagePath;
+              setUploadedFileUrl(uploadRes.publicUrl);
+              setUploadedStoragePath(uploadRes.storagePath);
+              setUploadedFileSignature(sig);
+            } else {
+              setValidationError(`فشل رفع الملف إلى التخزين السحابي: ${uploadRes.error || 'خطأ غير معروف في الرفع'}`);
+              setIsSubmitting(false);
+              return;
+            }
           }
         }
 
         const updateResult = await updateResource(resourceToEdit.id, {
           ...resourceDataRecord,
+          videoDuration: isVideo ? videoDuration.trim() : '',
           url: finalUploadedUrl,
           fileUrl: finalUploadedUrl,
           file_url: finalUploadedUrl,
-          download_url: finalUploadedUrl,
+          download_url: isVideo ? (resolvedVideoDownloadable ? finalUploadedUrl : undefined) : finalUploadedUrl,
           file_path: finalStoragePath,
           thumbnailUrl: finalCoverUrl,
           thumbnail_url: finalCoverUrl,
@@ -1005,6 +1392,8 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
 
         if (updateResult && updateResult.success) {
           setSelectedCoverFile(null);
+          setUploadedCoverUrl(undefined);
+          setUploadedCoverSignature(null);
           onClose();
         } else {
           setValidationError(updateResult?.error || 'تعذر تحديث المورد في قاعدة البيانات Supabase.');
@@ -1016,34 +1405,39 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         setIsSubmitting(false);
       }
     } else {
-      setIsSubmitting(true);
       try {
         const isReviewSubmit = finalStatus === 'submitted' || finalStatus === 'pending';
         const resolvedStatus: ResourceStatus = isReviewSubmit ? 'pending' : finalStatus;
 
-        // Reuse consistent resourceId matching the Supabase Storage upload path
-        const targetResourceId = isValidUuid(resourceId) ? resourceId : generateUuid();
-        let finalUploadedUrl = uploadedFileUrl || resourceDataRecord.fileUrl;
+        let finalUploadedUrl = isVideo && videoSource !== 'upload' ? resolvedVideoUrl : (uploadedFileUrl || resourceDataRecord.fileUrl);
         let finalStoragePath: string | undefined = uploadedStoragePath;
 
-        // If file is selected but was not yet uploaded in Step 2, upload now
-        if (selectedFile && !finalUploadedUrl) {
-          const uploadRes = await uploadResourceFile(
-            selectedFile,
-            selectedFile.name,
-            targetResourceId,
-            user?.id,
-            selectedFile.type
-          );
-          if (uploadRes.success && uploadRes.publicUrl) {
-            finalUploadedUrl = uploadRes.publicUrl;
-            finalStoragePath = uploadRes.storagePath;
-          } else {
-            setValidationError(`فشل رفع الملف إلى التخزين السحابي: ${uploadRes.error || 'خطأ غير معروف في الرفع'}`);
-            setIsSubmitting(false);
-            return;
+        // If file is selected and NOT yet uploaded in Step 2 (checked via uploadedFileUrl + signature), upload now
+        if (selectedFile && (!isVideo || videoSource === 'upload')) {
+          const sig = getFileSignature(selectedFile);
+          if (!finalUploadedUrl || uploadedFileSignature !== sig) {
+            const uploadRes = await uploadResourceFile(
+              selectedFile,
+              selectedFile.name,
+              targetResourceId,
+              user?.id,
+              selectedFile.type,
+              { onProgress: (pct) => setUploadProgress(pct) }
+            );
+            if (uploadRes.success && uploadRes.publicUrl) {
+              finalUploadedUrl = uploadRes.publicUrl;
+              finalStoragePath = uploadRes.storagePath;
+              setUploadedFileUrl(uploadRes.publicUrl);
+              setUploadedStoragePath(uploadRes.storagePath);
+              setUploadedFileSignature(sig);
+              setIsNewlyUploadedFile(true);
+            } else {
+              setValidationError(`فشل رفع الملف إلى التخزين السحابي: ${uploadRes.error || 'خطأ غير معروف في الرفع'}`);
+              setIsSubmitting(false);
+              return;
+            }
           }
-        } else if (finalHtml && (!finalUploadedUrl || !finalUploadedUrl.startsWith('http'))) {
+        } else if (!isVideo && finalHtml && (!finalUploadedUrl || !finalUploadedUrl.startsWith('http'))) {
           // If HTML content simulation created without binary file, upload as HTML simulation file
           const uploadRes = await uploadResourceFile(
             finalHtml,
@@ -1068,7 +1462,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
           url: finalUploadedUrl,
           fileUrl: finalUploadedUrl,
           file_url: finalUploadedUrl,
-          download_url: finalUploadedUrl,
+          download_url: isVideo ? (resolvedVideoDownloadable ? finalUploadedUrl : undefined) : finalUploadedUrl,
           file_path: finalStoragePath,
           thumbnailUrl: finalCoverUrl,
           thumbnail_url: finalCoverUrl,
@@ -1082,12 +1476,13 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
 
         if (saved) {
           setSelectedCoverFile(null);
+          setUploadedCoverUrl(undefined);
+          setUploadedCoverSignature(null);
           setIsNewlyUploadedFile(false);
           onClose();
         } else {
-          // Database failure after Storage upload attempts to delete the uploaded object (Rollback)
-          // ONLY delete if this is a newly uploaded file in this session, avoiding accidental deletion of existing or in-use files
-          if (isNewlyUploadedFile && finalStoragePath && finalStoragePath !== (resourceToEdit as any)?.file_path) {
+          // Keep uploaded video file on retry when isVideo so retrying Save/Submit skips re-uploading to Storage
+          if (!isVideo && isNewlyUploadedFile && finalStoragePath && finalStoragePath !== (resourceToEdit as any)?.file_path) {
             await deleteResourceFile(finalStoragePath).catch((cleanupErr) => {
               console.warn('Rollback delete failed:', cleanupErr);
             });
@@ -1231,6 +1626,56 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
           {currentStep === 1 && (
             <div className="space-y-5 animate-in fade-in">
               
+              {/* Featured Educational Video Option Card */}
+              <div className={`p-3.5 rounded-2xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                isVideoMode
+                  ? 'bg-gradient-to-r from-sky-50 via-cyan-50 to-indigo-50 border-sky-400 shadow-xs'
+                  : 'bg-slate-50/90 border-slate-200 hover:border-sky-300'
+              }`}>
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0 shadow-sm text-lg">
+                    🎬
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-extrabold text-slate-900">🎬 فيديو تعليمي</span>
+                      {isVideoMode && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-600 text-white">
+                          الوضع النشط
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                      أدرج درساً مرئياً برفع ملف MP4/WebM (حتى 50MB)، أو رابط فيديو مباشر، أو رابط YouTube أو منصة تعليمية مدعومة.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResourceType('فيديو تعليمي');
+                      setCategory('عرض وشرح تعليمي');
+                      setHtmlContent('');
+                      setIsZipValidated(false);
+                      setZipValidationDetails(null);
+                      if (!tags.includes('فيديو تعليمي')) {
+                        setTags((prev) => Array.from(new Set([...prev, 'فيديو تعليمي'])));
+                      }
+                      showToast('تم تفعيل وضع إدراج الفيديو التعليمي 🎬', 'info');
+                    }}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                      isVideoMode
+                        ? 'bg-sky-700 text-white shadow-xs'
+                        : 'bg-sky-600 hover:bg-sky-700 text-white shadow-xs'
+                    }`}
+                  >
+                    <Video className="w-3.5 h-3.5" />
+                    <span>{isVideoMode ? 'وضع الفيديو مُفعّل ✓' : 'اختيار فيديو تعليمي'}</span>
+                  </button>
+                </div>
+              </div>
+
               {/* Quick Preset Buttons for Testing */}
               {!resourceToEdit && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1674,130 +2119,421 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
                 </div>
               </div>
 
-              {/* Specialized Interactive HTML Mode Section */}
-              <div className="p-5 rounded-3xl border-2 border-dashed border-sky-300 bg-gradient-to-b from-sky-50/70 to-cyan-50/30 space-y-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                      <FileArchive className="w-5 h-5 text-sky-600" />
-                      <span>الملف الرئيسي: رفع الحزم التفاعلية والملفات التعليمية</span>
-                    </h4>
-                    <p className="text-xs text-sky-800 font-medium mt-1">
-                      يمكن رفع حزمة تفاعلية بصيغة ZIP تحتوي على ملف index.html وملفات CSS وJavaScript والصور والملفات المساندة.
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={handleLoadDemoZip}
-                    className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs shrink-0 cursor-pointer"
-                  >
-                    ⚡ حزمة تجريبية نموذجية
-                  </button>
-                </div>
-
-                {/* Expected Package Structure Reference Card */}
-                <div className="bg-white/80 backdrop-blur-xs p-3.5 rounded-2xl border border-sky-200 text-xs">
-                  <span className="font-bold text-slate-800 block mb-1.5 text-[11px]">
-                    الهيكل النموذجي المتوقع لحزمة ZIP التفاعلية:
-                  </span>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px] text-slate-600">
-                    <div className="bg-sky-50/80 px-2 py-1 rounded-lg">📄 index.html (الملف الرئيسي)</div>
-                    <div className="bg-sky-50/80 px-2 py-1 rounded-lg">🎨 style.css (التنسيقات)</div>
-                    <div className="bg-sky-50/80 px-2 py-1 rounded-lg">⚡ script.js (البرمجة التفاعلية)</div>
-                    <div className="bg-sky-50/80 px-2 py-1 rounded-lg">📁 assets/ (الملفات المساندة)</div>
-                    <div className="bg-sky-50/80 px-2 py-1 rounded-lg">🖼️ images/ (الصور والرموز)</div>
-                    <div className="bg-sky-50/80 px-2 py-1 rounded-lg">🔤 fonts/ (الخطوط)</div>
-                  </div>
-                </div>
-
-                {/* Dropzone File Input */}
-                <div className="text-center py-4 bg-white rounded-2xl border border-sky-200">
-                  <input
-                    type="file"
-                    id={fileInputId}
-                    onChange={handleFileUpload}
-                    className="hidden"
-                    accept=".html,.htm,.zip,.pdf,.ppt,.pptx,.doc,.docx,.png,.jpg,.jpeg,.mp4"
-                  />
-                  <label htmlFor={fileInputId} className="cursor-pointer block px-4">
-                    <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto mb-2 shadow-xs">
-                      {fileName.endsWith('.zip') ? (
-                        <FileArchive className="w-6 h-6 text-indigo-600" />
-                      ) : (
-                        <UploadCloud className="w-6 h-6" />
-                      )}
+              {isVideoMode ? (
+                /* Specialized Educational Video Module (4 Sources + Auto Thumbnail + Preview + Progress Bar) */
+                <div className="p-5 rounded-3xl border-2 border-dashed border-sky-300 bg-gradient-to-b from-sky-50/75 to-cyan-50/35 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                        <Film className="w-5 h-5 text-sky-600" />
+                        <span>🎬 مصدر الفيديو التعليمي وطريقة الإدراج</span>
+                      </h4>
+                      <p className="text-xs text-sky-800 font-medium mt-1">
+                        اختر مصدر الفيديو المناسب (رفع ملف MP4/WebM حتى 50 ميجابايت، رابط مباشر، YouTube، أو منصة تعليمية مدعومة).
+                      </p>
                     </div>
-                    <p className="text-xs font-bold text-slate-800">
-                      {fileName ? fileName : 'اضغط هنا لاختيار ملف الحزمة أو المورد من جهازك'}
-                    </p>
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      يدعم: ZIP (حزم تفاعلية كاملة)، HTML، PDF، PPTX، DOCX، MP4، صور (الحد الأقصى 50MB)
-                    </p>
-                  </label>
-
-                  {/* Upload Progress Bar */}
-                  {isUploading && (
-                    <div className="mt-3 max-w-xs mx-auto px-4">
-                      <div className="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
-                        <div className="bg-sky-500 h-2 transition-all duration-300" style={{ width: `${uploadProgress}%` }}></div>
-                      </div>
-                      <span className="text-[11px] text-sky-700 font-bold mt-1 block">
-                        جارٍ فحص وتحليل الملف... {uploadProgress}%
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Validation Success Badge */}
-                  {isZipValidated && (
-                    <div className="mt-3 inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                      <span>تم التحقق من الحزمة بنجاح: تم التعرف على ملف index.html الرئيسي وكافة التبعات</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Live Preview Button if validated HTML */}
-                {htmlContent && (
-                  <div className="flex items-center justify-between p-3 bg-indigo-50 border border-indigo-200 rounded-2xl text-xs">
-                    <div className="flex items-center gap-2 text-indigo-900 font-bold">
-                      <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                      <span>كود المحاكاة جاهز في البيئة المعزولة الآمنة (Sandboxed Iframe)</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowLivePreview(!showLivePreview)}
-                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>{showLivePreview ? 'إخفاء المعاينة التفاعلية' : 'معاينة المورد التفاعلي'}</span>
-                    </button>
-                  </div>
-                )}
-
-                {/* Inline Live Sandboxed Preview */}
-                {showLivePreview && htmlContent && (
-                  <div className="rounded-2xl overflow-hidden border border-slate-700 bg-slate-950 shadow-lg animate-in zoom-in-95">
-                    <div className="px-4 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs text-white">
-                      <span className="font-bold flex items-center gap-1.5 text-cyan-400">
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>معاينة حية للمورد التفاعلي داخل إطار آمن ومعزول (Sandboxed)</span>
-                      </span>
-                      <span className="text-[10px] text-slate-400">
-                        مدرسة محلاح للبنات (5–12)
-                      </span>
-                    </div>
-                    <div className="h-64 sm:h-80 bg-slate-900">
-                      <iframe
-                        srcDoc={htmlContent}
-                        title="معاينة تفاعلية"
-                        className="w-full h-full border-none"
-                        sandbox="allow-scripts"
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={videoDuration}
+                        onChange={(e) => setVideoDuration(e.target.value)}
+                        placeholder="المدة (اختياري: 06:30)"
+                        className="w-36 px-3 py-1.5 bg-white border border-sky-200 rounded-xl text-xs font-medium focus:outline-none focus:ring-1 focus:ring-sky-500"
                       />
                     </div>
                   </div>
-                )}
-              </div>
+
+                  {/* 4 Video Source Selector Buttons */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoSource('upload');
+                        setValidationError('');
+                      }}
+                      className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex items-center gap-2.5 ${
+                        videoSource === 'upload'
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-sky-300'
+                      }`}
+                    >
+                      <UploadCloud className="w-4 h-4 shrink-0" />
+                      <div>
+                        <span className="text-xs font-bold block">رفع من الجهاز</span>
+                        <span className={`text-[10px] ${videoSource === 'upload' ? 'text-sky-100' : 'text-slate-400'}`}>MP4 / WebM (≤50MB)</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoSource('youtube');
+                        setValidationError('');
+                      }}
+                      className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex items-center gap-2.5 ${
+                        videoSource === 'youtube'
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-sky-300'
+                      }`}
+                    >
+                      <Youtube className="w-4 h-4 shrink-0" />
+                      <div>
+                        <span className="text-xs font-bold block">رابط YouTube</span>
+                        <span className={`text-[10px] ${videoSource === 'youtube' ? 'text-sky-100' : 'text-slate-400'}`}>watch / youtu.be / shorts</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoSource('direct');
+                        setValidationError('');
+                      }}
+                      className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex items-center gap-2.5 ${
+                        videoSource === 'direct'
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-sky-300'
+                      }`}
+                    >
+                      <Link2 className="w-4 h-4 shrink-0" />
+                      <div>
+                        <span className="text-xs font-bold block">رابط فيديو مباشر</span>
+                        <span className={`text-[10px] ${videoSource === 'direct' ? 'text-sky-100' : 'text-slate-400'}`}>ملف .mp4 أو .webm</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoSource('external');
+                        setValidationError('');
+                      }}
+                      className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex items-center gap-2.5 ${
+                        videoSource === 'external'
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-sky-300'
+                      }`}
+                    >
+                      <Globe className="w-4 h-4 shrink-0" />
+                      <div>
+                        <span className="text-xs font-bold block">رابط خارجي مدعوم</span>
+                        <span className={`text-[10px] ${videoSource === 'external' ? 'text-sky-100' : 'text-slate-400'}`}>Vimeo / Drive / Loom</span>
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* SOURCE A: Upload Video File from Device */}
+                  {videoSource === 'upload' ? (
+                    <div className="bg-white rounded-2xl border border-sky-200 p-4 space-y-3">
+                      <input
+                        type="file"
+                        id={videoUploadInputId}
+                        onChange={handleVideoFileSelection}
+                        accept=".mp4,.webm,video/mp4,video/webm"
+                        className="hidden"
+                      />
+                      <label
+                        htmlFor={videoUploadInputId}
+                        className="block text-center py-5 px-4 rounded-xl border border-dashed border-sky-200 hover:border-sky-400 hover:bg-sky-50/40 transition-all cursor-pointer"
+                      >
+                        <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto mb-2 shadow-xs">
+                          <Video className="w-6 h-6" />
+                        </div>
+                        <p className="text-xs font-bold text-slate-800">
+                          {selectedFile ? `${selectedFile.name} (${fileSize})` : uploadedFileUrl ? 'فيديو مرفوع مسبقاً — اضغط لاستبدال الملف' : 'اضغط لاختيار ملف فيديو من جهازك'}
+                        </p>
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          الصيغ المدعومة فقط: MP4 وWebM • الحد الأقصى للحجم: 50 ميجابايت
+                        </p>
+                      </label>
+
+                      {/* Real Upload Progress & Operation Status */}
+                      {(isUploading || uploadProgress > 0 || uploadStatusText) && (
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                          <div className="flex items-center justify-between text-xs font-bold">
+                            <span className={uploadedFileUrl ? 'text-emerald-700' : isUploading ? 'text-sky-700' : 'text-rose-700'}>
+                              {uploadStatusText || (isUploading ? `جارٍ الرفع... ${uploadProgress}%` : '')}
+                            </span>
+                            <span className="font-mono text-slate-700">{uploadProgress}%</span>
+                          </div>
+                          <div className="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-200 ${
+                                uploadedFileUrl ? 'bg-emerald-500' : isUploading ? 'bg-sky-500' : 'bg-rose-500'
+                              }`}
+                              style={{ width: `${uploadProgress}%` }}
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            {isUploading ? (
+                              <button
+                                type="button"
+                                onClick={handleCancelActiveUpload}
+                                className="px-3 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 text-[11px] font-bold cursor-pointer"
+                              >
+                                إيقاف الرفع
+                              </button>
+                            ) : selectedFile && !uploadedFileUrl ? (
+                              <button
+                                type="button"
+                                onClick={() => performVideoFileUpload(selectedFile)}
+                                className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>إعادة محاولة الرفع</span>
+                              </button>
+                            ) : uploadedFileUrl ? (
+                              <span className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>تم الربط مع التخزين السحابي (لن يُعاد رفع الملف عند الحفظ)</span>
+                              </span>
+                            ) : null}
+
+                            {selectedFile && (
+                              <button
+                                type="button"
+                                disabled={isCapturingThumb}
+                                onClick={() => handleAutoCaptureVideoThumbnail(selectedFile, false)}
+                                className="px-3 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span>{isCapturingThumb ? 'جارٍ الالتقاط...' : 'التقاط غلاف من الفيديو'}</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    /* SOURCE B/C/D: Video URL Input (YouTube / Direct / External) */
+                    <div className="bg-white rounded-2xl border border-sky-200 p-4 space-y-3">
+                      <label className="block text-xs font-bold text-slate-800">
+                        {videoSource === 'youtube'
+                          ? 'رابط فيديو YouTube'
+                          : videoSource === 'direct'
+                          ? 'الرابط المباشر لملف الفيديو (.mp4 أو .webm)'
+                          : 'رابط الفيديو التعليمي من منصة مدعومة (Vimeo / Dailymotion / Google Drive / Loom / Streamable)'}
+                      </label>
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={videoUrlInput}
+                        onChange={(e) => handleVideoUrlChange(e.target.value)}
+                        placeholder={
+                          videoSource === 'youtube'
+                            ? 'https://www.youtube.com/watch?v=...'
+                            : videoSource === 'direct'
+                            ? 'https://example.com/lesson-video.mp4'
+                            : 'https://vimeo.com/123456789'
+                        }
+                        className="w-full px-3.5 py-2.5 bg-slate-50 rounded-xl border border-slate-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-500 text-xs font-mono text-left"
+                      />
+
+                      {(() => {
+                        if (!videoUrlInput.trim()) return null;
+                        const resolved = resolveVideoSource(videoUrlInput, videoSource);
+                        if (!resolved.valid) {
+                          return (
+                            <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+                              <AlertCircle className="w-4 h-4 shrink-0" />
+                              <span>{resolved.error}</span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5">
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                              <span>تم التحقق من الرابط بنجاح: {resolved.providerLabel}</span>
+                            </span>
+                            {resolved.youtubeId && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const ytThumb = getYouTubeThumbnailUrl(resolved.youtubeId!);
+                                  setThumbnailUrl(ytThumb);
+                                  setSelectedCoverFile(null);
+                                  setHasCustomCover(false);
+                                  showToast('تم تطبيق الصورة المصغرة التلقائية من YouTube', 'success');
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                استخدام غلاف YouTube التلقائي
+                              </button>
+                            )}
+                            {resolved.playbackMode === 'html5' && (
+                              <button
+                                type="button"
+                                disabled={isCapturingThumb}
+                                onClick={() => handleAutoCaptureVideoThumbnail(resolved.playUrl, false)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                {isCapturingThumb ? 'جارٍ الالتقاط...' : 'التقاط غلاف من الفيديو'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {/* Video Preview Button & Inline VideoPlayer */}
+                  {((videoSource === 'upload' && Boolean(uploadedFileUrl)) || (videoSource !== 'upload' && resolveVideoSource(videoUrlInput, videoSource).valid)) && (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between p-3 bg-indigo-50 border border-indigo-200 rounded-2xl text-xs">
+                        <div className="flex items-center gap-2 text-indigo-900 font-bold">
+                          <Play className="w-4 h-4 text-indigo-600" />
+                          <span>الفيديو جاهز للمعاينة قبل الحفظ والإرسال للمراجعة</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowVideoPreview(!showVideoPreview)}
+                          className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>{showVideoPreview ? 'إخفاء معاينة الفيديو' : 'معاينة الفيديو'}</span>
+                        </button>
+                      </div>
+
+                      {showVideoPreview && (
+                        <VideoPlayer
+                          url={videoSource === 'upload' ? uploadedFileUrl : videoUrlInput}
+                          title={title || 'معاينة الفيديو التعليمي'}
+                          posterUrl={thumbnailUrl}
+                          videoSource={videoSource}
+                          allowDownload={false}
+                          className="w-full"
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                /* Specialized Interactive HTML Mode Section */
+                <div className="p-5 rounded-3xl border-2 border-dashed border-sky-300 bg-gradient-to-b from-sky-50/70 to-cyan-50/30 space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                        <FileArchive className="w-5 h-5 text-sky-600" />
+                        <span>الملف الرئيسي: رفع الحزم التفاعلية والملفات التعليمية</span>
+                      </h4>
+                      <p className="text-xs text-sky-800 font-medium mt-1">
+                        يمكن رفع حزمة تفاعلية بصيغة ZIP تحتوي على ملف index.html وملفات CSS وJavaScript والصور والملفات المساندة.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleLoadDemoZip}
+                      className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs shrink-0 cursor-pointer"
+                    >
+                      ⚡ حزمة تجريبية نموذجية
+                    </button>
+                  </div>
+
+                  {/* Expected Package Structure Reference Card */}
+                  <div className="bg-white/80 backdrop-blur-xs p-3.5 rounded-2xl border border-sky-200 text-xs">
+                    <span className="font-bold text-slate-800 block mb-1.5 text-[11px]">
+                      الهيكل النموذجي المتوقع لحزمة ZIP التفاعلية:
+                    </span>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px] text-slate-600">
+                      <div className="bg-sky-50/80 px-2 py-1 rounded-lg">📄 index.html (الملف الرئيسي)</div>
+                      <div className="bg-sky-50/80 px-2 py-1 rounded-lg">🎨 style.css (التنسيقات)</div>
+                      <div className="bg-sky-50/80 px-2 py-1 rounded-lg">⚡ script.js (البرمجة التفاعلية)</div>
+                      <div className="bg-sky-50/80 px-2 py-1 rounded-lg">📁 assets/ (الملفات المساندة)</div>
+                      <div className="bg-sky-50/80 px-2 py-1 rounded-lg">🖼️ images/ (الصور والرموز)</div>
+                      <div className="bg-sky-50/80 px-2 py-1 rounded-lg">🔤 fonts/ (الخطوط)</div>
+                    </div>
+                  </div>
+
+                  {/* Dropzone File Input */}
+                  <div className="text-center py-4 bg-white rounded-2xl border border-sky-200">
+                    <input
+                      type="file"
+                      id={fileInputId}
+                      onChange={handleFileUpload}
+                      className="hidden"
+                      accept=".html,.htm,.zip,.pdf,.ppt,.pptx,.doc,.docx,.png,.jpg,.jpeg,.mp4,.webm"
+                    />
+                    <label htmlFor={fileInputId} className="cursor-pointer block px-4">
+                      <div className="w-12 h-12 rounded-2xl bg-sky-100 text-sky-600 flex items-center justify-center mx-auto mb-2 shadow-xs">
+                        {fileName.endsWith('.zip') ? (
+                          <FileArchive className="w-6 h-6 text-indigo-600" />
+                        ) : (
+                          <UploadCloud className="w-6 h-6" />
+                        )}
+                      </div>
+                      <p className="text-xs font-bold text-slate-800">
+                        {fileName ? fileName : 'اضغط هنا لاختيار ملف الحزمة أو المورد من جهازك'}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        يدعم: ZIP (حزم تفاعلية كاملة)، HTML، PDF، PPTX، DOCX، MP4/WebM، صور (الحد الأقصى 50MB)
+                      </p>
+                    </label>
+
+                    {/* Upload Progress Bar */}
+                    {isUploading && (
+                      <div className="mt-3 max-w-xs mx-auto px-4">
+                        <div className="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
+                          <div className="bg-sky-500 h-2 transition-all duration-300" style={{ width: `${uploadProgress}%` }}></div>
+                        </div>
+                        <span className="text-[11px] text-sky-700 font-bold mt-1 block">
+                          جارٍ فحص وتحليل الملف... {uploadProgress}%
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Validation Success Badge */}
+                    {isZipValidated && (
+                      <div className="mt-3 inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        <span>تم التحقق من الحزمة بنجاح: تم التعرف على ملف index.html الرئيسي وكافة التبعات</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Live Preview Button if validated HTML */}
+                  {htmlContent && (
+                    <div className="flex items-center justify-between p-3 bg-indigo-50 border border-indigo-200 rounded-2xl text-xs">
+                      <div className="flex items-center gap-2 text-indigo-900 font-bold">
+                        <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                        <span>كود المحاكاة جاهز في البيئة المعزولة الآمنة (Sandboxed Iframe)</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowLivePreview(!showLivePreview)}
+                        className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>{showLivePreview ? 'إخفاء المعاينة التفاعلية' : 'معاينة المورد التفاعلي'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Inline Live Sandboxed Preview */}
+                  {showLivePreview && htmlContent && (
+                    <div className="rounded-2xl overflow-hidden border border-slate-700 bg-slate-950 shadow-lg animate-in zoom-in-95">
+                      <div className="px-4 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs text-white">
+                        <span className="font-bold flex items-center gap-1.5 text-cyan-400">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>معاينة حية للمورد التفاعلي داخل إطار آمن ومعزول (Sandboxed)</span>
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          مدرسة محلاح للبنات (5–12)
+                        </span>
+                      </div>
+                      <div className="h-64 sm:h-80 bg-slate-900">
+                        <iframe
+                          srcDoc={htmlContent}
+                          title="معاينة تفاعلية"
+                          className="w-full h-full border-none"
+                          sandbox="allow-scripts"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Supporting Files Management */}
               <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
@@ -1970,13 +2706,18 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
                 <div className="flex items-center justify-between py-2">
                   <div>
                     <span className="text-xs font-bold text-slate-800 block">إتاحة التحميل المباشر</span>
-                    <span className="text-[11px] text-slate-500">تمكين المستخدمين من تنزيل ملف المورد وحزمته للعمل بدون إنترنت</span>
+                    <span className="text-[11px] text-slate-500">
+                      {isCurrentVideoDownloadable
+                        ? 'تمكين المستخدمين من تنزيل ملف المورد للعمل بدون إنترنت'
+                        : 'غير متاح لروابط البث المضمنة (YouTube / المنصات الخارجية)؛ متاح فقط للملفات المرفوعة أو روابط MP4/WebM المباشرة'}
+                    </span>
                   </div>
                   <input
                     type="checkbox"
-                    checked={allowDownload}
+                    disabled={!isCurrentVideoDownloadable}
+                    checked={isCurrentVideoDownloadable ? allowDownload : false}
                     onChange={(e) => setAllowDownload(e.target.checked)}
-                    className="w-5 h-5 text-sky-600 rounded cursor-pointer"
+                    className="w-5 h-5 text-sky-600 rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
@@ -2068,8 +2809,30 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
                   </div>
                 )}
 
-                {/* Security Verification & Interactive Test Sandbox in Step 4 */}
-                {htmlContent && (
+                {/* Security Verification & Interactive Test Sandbox or Video Preview in Step 4 */}
+                {isVideoMode && ((videoSource === 'upload' && uploadedFileUrl) || (videoSource !== 'upload' && resolveVideoSource(videoUrlInput, videoSource).valid)) ? (
+                  <div className="bg-slate-900 text-white p-4 rounded-2xl space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Film className="w-4 h-4 text-sky-400" />
+                        <span className="text-xs font-bold text-sky-300">
+                          معاينة الفيديو التعليمي قبل الحفظ والإرسال للمراجعة
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-400">
+                        {resolveVideoSource(videoSource === 'upload' ? uploadedFileUrl : videoUrlInput, videoSource).providerLabel}
+                      </span>
+                    </div>
+                    <VideoPlayer
+                      url={videoSource === 'upload' ? uploadedFileUrl : videoUrlInput}
+                      title={title || 'معاينة الفيديو التعليمي'}
+                      posterUrl={thumbnailUrl}
+                      videoSource={videoSource}
+                      allowDownload={false}
+                      className="w-full"
+                    />
+                  </div>
+                ) : htmlContent ? (
                   <div className="bg-slate-900 text-white p-4 rounded-2xl space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
@@ -2092,7 +2855,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
                       />
                     </div>
                   </div>
-                )}
+                ) : null}
               </div>
             </div>
           )}

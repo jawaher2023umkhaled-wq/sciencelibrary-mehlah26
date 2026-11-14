@@ -1,7 +1,7 @@
 import { supabase } from './supabase';
-import { ResourceItem, PreviewType, ResourceStatus, isPdfResource, isPptxResource } from '../types';
+import { ResourceItem, PreviewType, ResourceStatus, isPdfResource, isPptxResource, isVideoResource, VideoSourceType } from '../types';
+import { resolveVideoSource, getYouTubeThumbnailUrl, parseYouTubeVideoId } from '../utils/videoUtils';
 import { getSimulationContent } from '../data/simulations';
-import { storageService } from './storageService';
 
 /**
  * Validates whether a string is a standard RFC4122 v4 UUID.
@@ -25,27 +25,51 @@ export function generateUuid(): string {
   });
 }
 
-/**
- * Helper to gracefully retry Supabase queries if optional columns are not yet in the database schema.
- */
-async function executeWithSchemaFallback(
-  action: (row: Record<string, unknown>) => PromiseLike<{ data: any; error: any; status?: number; statusText?: string }>,
-  initialRow: Record<string, unknown>
-): Promise<{ data: any; error: any; status?: number; statusText?: string }> {
-  let row = { ...initialRow };
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const res = await action(row);
-    if (!res.error) return res;
-    if (res.error.code === 'PGRST204' && typeof res.error.message === 'string') {
-      const match = res.error.message.match(/'([^']+)' column/);
-      if (match && match[1] && match[1] in row) {
-        delete row[match[1]];
-        continue;
-      }
-    }
-    return res;
+function parseDbVideoSource(raw: unknown): VideoSourceType | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const val = raw.trim().toLowerCase();
+  if (val === 'upload' || val === 'direct' || val === 'youtube' || val === 'external') {
+    return val;
   }
-  return await action(row);
+  return undefined;
+}
+
+function parseDbTags(rawTags: unknown): string[] {
+  if (Array.isArray(rawTags)) {
+    return rawTags.map((t) => String(t).trim()).filter(Boolean);
+  }
+  if (typeof rawTags === 'string' && rawTags.trim().length > 0) {
+    const trimmed = rawTags.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      return trimmed
+        .slice(1, -1)
+        .split(',')
+        .map((s) => s.replace(/^"|"$/g, '').trim())
+        .filter(Boolean);
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((t) => String(t).trim()).filter(Boolean);
+      }
+    } catch {
+      return trimmed
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return [];
+}
+
+function formatSupabaseMutationError(error: { code?: string; message?: string }, status?: number): string {
+  const msg = error?.message || 'خطأ غير معروف في قاعدة البيانات';
+  if (error?.code === 'PGRST204' || error?.code === '42703') {
+    const colMatch = msg.match(/'([^']+)' column/) || msg.match(/column\s+[^.]*\.?([a-zA-Z0-9_]+)\s+does not exist/i);
+    const missingCol = colMatch?.[1] || 'غير محدد';
+    return `[Status ${status || 400} - Code ${error.code}] العمود (${missingCol}) غير موجود في جدول public.resources. يرجى تنفيذ ملف الترحيل SQL (supabase/migrations/20261113_add_video_metadata_columns.sql) في لوحة Supabase أولاً. (${msg})`;
+  }
+  return `[Status ${status || 'N/A'}${error.code ? ` - Code ${error.code}` : ''}] ${msg}`;
 }
 
 /**
@@ -86,11 +110,13 @@ export function toSupabaseRow(item: ResourceItem): Record<string, unknown> {
   const id = isValidUuid(item.id) ? item.id : generateUuid();
 
   const isPdf = isPdfResource(item);
+  const isPptx = isPptxResource(item);
+  const isVideo = isVideoResource(item);
 
-  const rawHtml = isPdf ? undefined : (item.htmlContent || item.html_content);
+  const rawHtml = (isPdf || isPptx || isVideo) ? undefined : (item.htmlContent || item.html_content);
   let url = item.url || item.download_url || item.fileUrl || item.file_url || '';
 
-  if (!isPdf) {
+  if (!isPdf && !isPptx && !isVideo) {
     if (rawHtml && rawHtml.trim().length > 0) {
       if (!url || url.startsWith('https://images.unsplash.com') || url.startsWith('data:image') || !url.startsWith('http')) {
         url = 'data:text/html;charset=utf-8,' + encodeURIComponent(rawHtml);
@@ -105,27 +131,67 @@ export function toSupabaseRow(item: ResourceItem): Record<string, unknown> {
     }
   }
 
-  const downloadUrl = (item.download_url && item.download_url.startsWith('http'))
-    ? item.download_url
-    : (item.url && item.url.startsWith('http') && !item.url.startsWith('https://images.unsplash.com'))
-    ? item.url
-    : (item.fileUrl && item.fileUrl.startsWith('http') && !item.fileUrl.startsWith('https://images.unsplash.com'))
-    ? item.fileUrl
-    : (url.startsWith('http') && !url.startsWith('https://images.unsplash.com') ? url : undefined);
+  let downloadUrl: string | undefined = undefined;
+  let resolvedVideoSourceForRow: VideoSourceType | undefined = undefined;
+  if (isVideo) {
+    const resolvedVideo = resolveVideoSource(
+      {
+        url: item.url || item.fileUrl || item.file_url || url,
+        download_url: item.download_url,
+        fileUrl: item.fileUrl,
+        file_url: item.file_url,
+        videoSource: item.videoSource
+      },
+      item.videoSource
+    );
+    if (resolvedVideo.valid) {
+      url = resolvedVideo.originalUrl;
+      downloadUrl = resolvedVideo.isDownloadable ? resolvedVideo.originalUrl : undefined;
+      if (resolvedVideo.sourceType !== 'unsupported' && resolvedVideo.sourceType !== 'invalid') {
+        resolvedVideoSourceForRow = resolvedVideo.sourceType;
+      }
+    } else if (item.videoSource) {
+      resolvedVideoSourceForRow = item.videoSource;
+    }
+  } else {
+    downloadUrl = (item.download_url && item.download_url.startsWith('http'))
+      ? item.download_url
+      : (item.url && item.url.startsWith('http') && !item.url.startsWith('https://images.unsplash.com'))
+      ? item.url
+      : (item.fileUrl && item.fileUrl.startsWith('http') && !item.fileUrl.startsWith('https://images.unsplash.com'))
+      ? item.fileUrl
+      : (url.startsWith('http') && !url.startsWith('https://images.unsplash.com') ? url : undefined);
+  }
 
   const { gradeName } = normalizeGrade(item.gradeName || item.gradeId);
   const { subjectName } = normalizeSubject(item.subjectName || item.subjectId);
 
-  // Strictly write confirmed production columns in public.resources:
-  // id, title, description, subject, grade, type, url, download_url, created_at, status, user_id, published_at, author_name, thumbnail_url
+  // Full schema columns in public.resources:
+  // id, title, description, subject, grade, type, url, download_url, created_at, status,
+  // user_id, published_at, author_name, thumbnail_url,
+  // video_source, video_duration, unit, topic, tags, usage_rights
   const effectiveAuthorName = (item.authorName || item.author || (item as any).author_name || '').trim();
-  const effectiveThumbnailUrl = (item.thumbnailUrl || item.thumbnail_url || item.image_url || '').trim();
+  let effectiveThumbnailUrl = (item.thumbnailUrl || item.thumbnail_url || item.image_url || '').trim();
+  if (isVideo && (!effectiveThumbnailUrl || effectiveThumbnailUrl.startsWith('blob:') || effectiveThumbnailUrl.startsWith('data:'))) {
+    const ytId = parseYouTubeVideoId(url);
+    if (ytId) {
+      effectiveThumbnailUrl = getYouTubeThumbnailUrl(ytId);
+    }
+  }
+
+  const effectiveUnit = typeof item.unit === 'string' ? item.unit.trim() : '';
+  const effectiveTopic = typeof item.topic === 'string' ? item.topic.trim() : '';
+  const effectiveTags = Array.isArray(item.tags)
+    ? item.tags.map((t) => String(t).trim()).filter(Boolean)
+    : [];
+  const effectiveUsageRights = typeof item.usageRights === 'string' ? item.usageRights.trim() : '';
+  const effectiveVideoDuration = isVideo && typeof item.videoDuration === 'string' ? item.videoDuration.trim() : '';
 
   const row: Record<string, unknown> = {
     id,
     title: item.title || 'مورد تعليمي بدون عنوان',
     description: item.description || '',
-    type: item.resourceType || item.type || (isPdf ? 'ملف PDF' : 'محاكاة'),
+    type: item.resourceType || item.type || (isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : isVideo ? 'فيديو تعليمي' : 'محاكاة'),
     subject: subjectName,
     grade: gradeName,
     url,
@@ -148,8 +214,32 @@ export function toSupabaseRow(item: ResourceItem): Record<string, unknown> {
     row.author_name = effectiveAuthorName;
   }
 
-  if (effectiveThumbnailUrl && !effectiveThumbnailUrl.startsWith('data:image')) {
+  if (effectiveThumbnailUrl && !effectiveThumbnailUrl.startsWith('data:image') && !effectiveThumbnailUrl.startsWith('blob:')) {
     row.thumbnail_url = effectiveThumbnailUrl;
+  }
+
+  if (resolvedVideoSourceForRow) {
+    row.video_source = resolvedVideoSourceForRow;
+  }
+
+  if (effectiveVideoDuration) {
+    row.video_duration = effectiveVideoDuration;
+  }
+
+  if (effectiveUnit) {
+    row.unit = effectiveUnit;
+  }
+
+  if (effectiveTopic) {
+    row.topic = effectiveTopic;
+  }
+
+  if (effectiveTags.length > 0) {
+    row.tags = effectiveTags;
+  }
+
+  if (effectiveUsageRights) {
+    row.usage_rights = effectiveUsageRights;
   }
 
   if (item.publishedAt) {
@@ -200,10 +290,25 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
     fileName: String(row.file_name || '')
   });
 
-  // Detect and decode HTML content from database record (NEVER for PDF or PPTX resources)
+  const isVideo = isVideoResource({
+    url: rawUrl,
+    download_url: downloadUrl,
+    type,
+    title,
+    fileName: String(row.file_name || '')
+  });
+
+  const resolvedVideo = isVideo
+    ? resolveVideoSource({
+        url: rawUrl || downloadUrl,
+        download_url: downloadUrl
+      })
+    : null;
+
+  // Detect and decode HTML content from database record (NEVER for PDF, PPTX, or Video resources)
   let extractedHtml: string | undefined = undefined;
 
-  if (!isPdf && !isPptx) {
+  if (!isPdf && !isPptx && !isVideo) {
     if (rawHtmlField && rawHtmlField.trim().length > 0) {
       extractedHtml = rawHtmlField;
     } else if (rawUrl.startsWith('data:text/html;charset=utf-8,')) {
@@ -226,7 +331,7 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
       extractedHtml = rawUrl;
     }
 
-    // If HTML is still not extracted and NOT an external URL, PDF, or PPTX, check built-in simulation repository
+    // If HTML is still not extracted and NOT an external URL, PDF, PPTX, or Video, check built-in simulation repository
     if (!extractedHtml && !rawUrl.startsWith('http')) {
       const builtinSim = getSimulationContent({ title, description, topic: title, resourceType: type, type });
       if (builtinSim) {
@@ -238,7 +343,7 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
   const isRawUrlImage = rawUrl.startsWith('https://images.unsplash.com') ||
                         /\.(png|jpg|jpeg|gif|webp|svg)($|\?)/i.test(rawUrl);
 
-  const isRawUrlHtmlOrStorage = !isPdf && !isPptx && (
+  const isRawUrlHtmlOrStorage = !isPdf && !isPptx && !isVideo && (
     rawUrl.toLowerCase().includes('.html') ||
     rawUrl.toLowerCase().includes('.htm') ||
     (rawUrl.includes('/storage/') && (rawUrl.endsWith('.html') || rawUrl.endsWith('.htm') || rawUrl.endsWith('.zip'))) ||
@@ -246,7 +351,9 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
   );
 
   let fileUrl: string | undefined = undefined;
-  if (isPdf || isPptx) {
+  if (isVideo) {
+    fileUrl = rawUrl || downloadUrl || resolvedVideo?.originalUrl || undefined;
+  } else if (isPdf || isPptx) {
     fileUrl = downloadUrl || rawUrl;
   } else if (isRawUrlHtmlOrStorage || (!isRawUrlImage && rawUrl.startsWith('http'))) {
     fileUrl = rawUrl;
@@ -256,11 +363,27 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
     fileUrl = `data:text/html;charset=utf-8,${encodeURIComponent(extractedHtml)}`;
   }
 
-  // Check local cache for fallback metadata if needed
-  const existingLocal = typeof window !== 'undefined' ? storageService.getResourceById(id) : undefined;
+  // Read strictly from Supabase database row (no localStorage fallback)
+  const dbVideoSource = parseDbVideoSource(row.video_source ?? row.videoSource);
+  const dbVideoDuration =
+    typeof row.video_duration === 'string' && row.video_duration.trim().length > 0
+      ? row.video_duration.trim()
+      : typeof row.videoDuration === 'string' && row.videoDuration.trim().length > 0
+      ? row.videoDuration.trim()
+      : undefined;
+  const dbUnit = typeof row.unit === 'string' && row.unit.trim().length > 0 ? row.unit.trim() : '';
+  const dbTopic = typeof row.topic === 'string' && row.topic.trim().length > 0 ? row.topic.trim() : '';
+  const dbTags = parseDbTags(row.tags);
+  const dbUsageRights =
+    typeof row.usage_rights === 'string' && row.usage_rights.trim().length > 0
+      ? row.usage_rights.trim()
+      : typeof row.usageRights === 'string' && row.usageRights.trim().length > 0
+      ? row.usageRights.trim()
+      : undefined;
 
   let detectedPdfName = title.toLowerCase().endsWith('.pdf') ? title : `${title}.pdf`;
   let detectedPptxName = (title.toLowerCase().endsWith('.pptx') || title.toLowerCase().endsWith('.ppt')) ? title : `${title}.pptx`;
+  let detectedVideoName = (title.toLowerCase().endsWith('.mp4') || title.toLowerCase().endsWith('.webm')) ? title : `${title}.mp4`;
   const pathSource = rawUrl || downloadUrl;
   if (pathSource && pathSource.includes('/')) {
     const segment = pathSource.split('/').pop()?.split('?')[0];
@@ -287,15 +410,28 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
             detectedPptxName = segment;
           }
         }
+      } else if (/\.(mp4|webm|ogv|m4v)$/i.test(segment)) {
+        try {
+          const decoded = decodeURIComponent(segment);
+          if (!/^_+(\.(mp4|webm|ogv|m4v))?$/i.test(decoded)) {
+            detectedVideoName = decoded;
+          }
+        } catch {
+          if (!/^_+(\.(mp4|webm|ogv|m4v))?$/i.test(segment)) {
+            detectedVideoName = segment;
+          }
+        }
       }
     }
   }
 
   let finalFileName = isPdf
-    ? (existingLocal?.fileName && existingLocal.fileName.toLowerCase().endsWith('.pdf') ? existingLocal.fileName : detectedPdfName)
+    ? detectedPdfName
     : isPptx
-    ? (existingLocal?.fileName && (existingLocal.fileName.toLowerCase().endsWith('.pptx') || existingLocal.fileName.toLowerCase().endsWith('.ppt')) ? existingLocal.fileName : detectedPptxName)
-    : (existingLocal?.fileName || `${title}.html`);
+    ? detectedPptxName
+    : isVideo
+    ? (resolvedVideo?.isDownloadable ? detectedVideoName : title)
+    : `${title}.html`;
 
   if (isPdf && (/^_+(\.pdf)?$/i.test(finalFileName) || finalFileName.startsWith('___'))) {
     finalFileName = title.toLowerCase().endsWith('.pdf') ? title : `${title}.pdf`;
@@ -308,9 +444,11 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
     ? '.pdf'
     : isPptx
     ? (rawUrlLower.endsWith('.ppt') ? '.ppt' : '.pptx')
-    : (existingLocal?.fileType || (isRawUrlHtmlOrStorage ? '.html' : undefined));
+    : isVideo
+    ? (rawUrlLower.includes('.webm') || downloadUrlLower.includes('.webm') ? '.webm' : resolvedVideo?.isDownloadable ? '.mp4' : 'video')
+    : (isRawUrlHtmlOrStorage ? '.html' : undefined);
 
-  const isInteractiveType = !isPdf && !isPptx && (
+  const isInteractiveType = !isPdf && !isPptx && !isVideo && (
     typeLower === 'simulation' ||
     typeLower.includes('simulation') ||
     typeLower.includes('محاكاة') ||
@@ -325,26 +463,33 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
     ? rawThumbnailField.trim()
     : undefined;
 
+  const youtubeAutoThumb = isVideo ? resolvedVideo?.autoThumbnailUrl : undefined;
+
   const thumbnailUrl = dbThumbnail
-    || (existingLocal?.thumbnailUrl && !existingLocal.thumbnailUrl.startsWith('data:image') ? existingLocal.thumbnailUrl : undefined)
+    || youtubeAutoThumb
     || (isRawUrlImage ? rawUrl : 'https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80');
 
   const rowStatus = row.status ? String(row.status) : undefined;
-  const status: ResourceStatus = (rowStatus as ResourceStatus) || existingLocal?.status || 'published';
-  const userId = (row.user_id && isValidUuid(String(row.user_id))) ? String(row.user_id) : (existingLocal?.user_id && isValidUuid(existingLocal.user_id) ? existingLocal.user_id : undefined);
-  const authorId = userId || (existingLocal?.authorId && isValidUuid(existingLocal.authorId) ? existingLocal.authorId : '');
+  const status: ResourceStatus = (rowStatus as ResourceStatus) || 'published';
+  const userId = (row.user_id && isValidUuid(String(row.user_id))) ? String(row.user_id) : undefined;
+  const authorId = userId || '';
   
   // Authoritative author_name from Supabase public.resources
   const dbAuthorName = (row.author_name && typeof row.author_name === 'string' && row.author_name.trim().length > 0)
     ? row.author_name.trim()
     : undefined;
-  const authorName = dbAuthorName || existingLocal?.authorName || 'مكتبة العلوم الرقمية';
+  const authorName = dbAuthorName || 'مكتبة العلوم الرقمية';
   const publishedAt = row.published_at ? String(row.published_at) : (status === 'published' ? createdAt : undefined);
 
   const { gradeId, gradeName } = normalizeGrade(grade);
   const { subjectId, subjectName } = normalizeSubject(subject);
-  const cleanUnit = (existingLocal?.unit && existingLocal.unit !== 'الوحدة التعليمية') ? existingLocal.unit : '';
-  const cleanTopic = (existingLocal?.topic && existingLocal.topic !== title) ? existingLocal.topic : title;
+
+  const resolvedVideoSource: VideoSourceType | undefined = isVideo
+    ? (dbVideoSource ||
+        (resolvedVideo && resolvedVideo.sourceType !== 'unsupported' && resolvedVideo.sourceType !== 'invalid'
+          ? resolvedVideo.sourceType
+          : undefined))
+    : undefined;
 
   return {
     id,
@@ -353,41 +498,52 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
     thumbnailUrl,
     thumbnail_url: thumbnailUrl,
     image_url: thumbnailUrl,
-    url: (isPdf || isPptx) ? (downloadUrl || rawUrl || fileUrl) : (rawUrl || downloadUrl || fileUrl),
-    download_url: (isPdf || isPptx) ? (downloadUrl || rawUrl || fileUrl) : (downloadUrl || rawUrl || fileUrl),
-    fileUrl: (isPdf || isPptx) ? (downloadUrl || rawUrl || fileUrl) : (fileUrl || (extractedHtml ? `data:text/html;charset=utf-8,${encodeURIComponent(extractedHtml)}` : undefined)),
-    file_url: (isPdf || isPptx) ? (downloadUrl || rawUrl || fileUrl) : fileUrl,
-    htmlContent: (isPdf || isPptx) ? undefined : extractedHtml,
-    html_content: (isPdf || isPptx) ? undefined : extractedHtml,
+    url: isVideo ? (rawUrl || downloadUrl || fileUrl) : (isPdf || isPptx) ? (downloadUrl || rawUrl || fileUrl) : (rawUrl || downloadUrl || fileUrl),
+    download_url: isVideo
+      ? (resolvedVideo?.isDownloadable ? (downloadUrl || rawUrl || fileUrl) : undefined)
+      : (isPdf || isPptx)
+      ? (downloadUrl || rawUrl || fileUrl)
+      : (downloadUrl || rawUrl || fileUrl),
+    fileUrl: isVideo
+      ? (rawUrl || downloadUrl || fileUrl)
+      : (isPdf || isPptx)
+      ? (downloadUrl || rawUrl || fileUrl)
+      : (fileUrl || (extractedHtml ? `data:text/html;charset=utf-8,${encodeURIComponent(extractedHtml)}` : undefined)),
+    file_url: isVideo ? (rawUrl || downloadUrl || fileUrl) : (isPdf || isPptx) ? (downloadUrl || rawUrl || fileUrl) : fileUrl,
+    htmlContent: (isPdf || isPptx || isVideo) ? undefined : extractedHtml,
+    html_content: (isPdf || isPptx || isVideo) ? undefined : extractedHtml,
     fileName: finalFileName,
-    fileType: isPdf ? '.pdf' : isPptx ? (rawUrlLower.endsWith('.ppt') ? '.ppt' : '.pptx') : finalFileType,
-    resourceType: isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : type,
-    type: isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : type,
+    fileType: finalFileType,
+    resourceType: isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : isVideo ? 'فيديو تعليمي' : type,
+    type: isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : isVideo ? 'فيديو تعليمي' : type,
+    videoSource: resolvedVideoSource,
+    videoDuration: dbVideoDuration,
     subjectName,
     gradeName,
     gradeId,
     subjectId,
-    curriculum: existingLocal?.curriculum || 'منهج سلطنة عُمان المعتمد',
-    unit: cleanUnit,
-    topic: cleanTopic || title,
+    curriculum: 'منهج سلطنة عُمان المعتمد',
+    unit: dbUnit,
+    topic: dbTopic || title,
     user_id: userId,
     authorId,
     authorName,
     author: authorName,
     status,
-    version: existingLocal?.version || '1.0',
-    tags: Array.isArray(existingLocal?.tags) && existingLocal.tags.length > 0 ? existingLocal.tags : [subjectName, gradeName, type],
-    supportingFiles: existingLocal?.supportingFiles || [],
-    units: existingLocal?.units || [],
-    ratingAverage: existingLocal?.ratingAverage ?? 0,
-    ratingCount: existingLocal?.ratingCount ?? 0,
-    usageCount: existingLocal?.usageCount ?? 0,
-    downloadCount: existingLocal?.downloadCount ?? 0,
-    previewType: isPdf ? 'document' : isPptx ? 'presentation' : (isInteractiveType ? 'html' : 'document'),
-    allowDownload: existingLocal?.allowDownload ?? true,
-    allowPreview: existingLocal?.allowPreview ?? true,
+    version: '1.0',
+    tags: dbTags.length > 0 ? dbTags : [subjectName, gradeName, isVideo ? 'فيديو تعليمي' : type],
+    supportingFiles: [],
+    units: [],
+    ratingAverage: 0,
+    ratingCount: 0,
+    usageCount: 0,
+    downloadCount: 0,
+    previewType: isPdf ? 'document' : isPptx ? 'presentation' : isVideo ? 'video' : (isInteractiveType ? 'html' : 'document'),
+    allowDownload: isVideo ? Boolean(resolvedVideo?.isDownloadable) : true,
+    allowPreview: true,
+    usageRights: dbUsageRights,
     createdAt,
-    updatedAt: existingLocal?.updatedAt || createdAt,
+    updatedAt: createdAt,
     publishedAt: publishedAt || (status === 'published' ? createdAt : undefined)
   };
 }
@@ -508,11 +664,31 @@ export const supabaseResourceService = {
 
       const isPdf = isPdfResource(item);
       const isPptx = isPptxResource(item);
+      const isVideo = isVideoResource(item);
 
-      const rawHtml = (isPdf || isPptx) ? undefined : (item.htmlContent || item.html_content);
+      const rawHtml = (isPdf || isPptx || isVideo) ? undefined : (item.htmlContent || item.html_content);
       let url = item.url || item.download_url || item.fileUrl || item.file_url || '';
 
-      if (!isPdf && !isPptx) {
+      if (isVideo) {
+        const resolvedVideo = resolveVideoSource(
+          {
+            url: item.url || item.fileUrl || item.file_url || url,
+            download_url: item.download_url,
+            fileUrl: item.fileUrl,
+            file_url: item.file_url,
+            videoSource: item.videoSource
+          },
+          item.videoSource
+        );
+        if (!resolvedVideo.valid) {
+          return {
+            data: null,
+            savedToSupabase: false,
+            error: resolvedVideo.error || 'رابط أو ملف الفيديو غير صالح. يرجى التحقق من مصدر الفيديو.'
+          };
+        }
+        url = resolvedVideo.originalUrl;
+      } else if (!isPdf && !isPptx) {
         if (rawHtml && rawHtml.trim().length > 0) {
           if (!url || url.startsWith('https://images.unsplash.com') || url.startsWith('data:image') || !url.startsWith('http')) {
             url = 'data:text/html;charset=utf-8,' + encodeURIComponent(rawHtml);
@@ -527,13 +703,25 @@ export const supabaseResourceService = {
         }
       }
 
-      const downloadUrl = (item.download_url && item.download_url.startsWith('http'))
-        ? item.download_url
-        : (item.url && item.url.startsWith('http') && !item.url.startsWith('https://images.unsplash.com'))
-        ? item.url
-        : (item.fileUrl && item.fileUrl.startsWith('http') && !item.fileUrl.startsWith('https://images.unsplash.com'))
-        ? item.fileUrl
-        : (url.startsWith('http') && !url.startsWith('https://images.unsplash.com') ? url : undefined);
+      let downloadUrl: string | undefined = undefined;
+      let resolvedVideoSourceForRow: VideoSourceType | undefined = undefined;
+      if (isVideo) {
+        const resolvedVideo = resolveVideoSource({ url, videoSource: item.videoSource }, item.videoSource);
+        downloadUrl = resolvedVideo.isDownloadable ? resolvedVideo.originalUrl : undefined;
+        if (resolvedVideo.sourceType !== 'unsupported' && resolvedVideo.sourceType !== 'invalid') {
+          resolvedVideoSourceForRow = resolvedVideo.sourceType;
+        } else if (item.videoSource) {
+          resolvedVideoSourceForRow = item.videoSource;
+        }
+      } else {
+        downloadUrl = (item.download_url && item.download_url.startsWith('http'))
+          ? item.download_url
+          : (item.url && item.url.startsWith('http') && !item.url.startsWith('https://images.unsplash.com'))
+          ? item.url
+          : (item.fileUrl && item.fileUrl.startsWith('http') && !item.fileUrl.startsWith('https://images.unsplash.com'))
+          ? item.fileUrl
+          : (url.startsWith('http') && !url.startsWith('https://images.unsplash.com') ? url : undefined);
+      }
 
       const now = new Date().toISOString();
       const finalStatus: ResourceStatus = isAdmin ? (item.status || 'published') : 'pending';
@@ -541,16 +729,32 @@ export const supabaseResourceService = {
         ? (item.publishedAt || now)
         : null;
 
-      // Confirmed database columns:
-      // id, title, description, subject, grade, type, url, download_url, created_at, status, user_id, published_at, author_name, thumbnail_url
+      // Full public.resources schema columns:
+      // id, title, description, subject, grade, type, url, download_url, created_at, status,
+      // user_id, published_at, author_name, thumbnail_url,
+      // video_source, video_duration, unit, topic, tags, usage_rights
       const effectiveAuthorName = (item.authorName || item.author || (item as any).author_name || '').trim();
-      const effectiveThumbnailUrl = (item.thumbnailUrl || item.thumbnail_url || item.image_url || '').trim();
+      let effectiveThumbnailUrl = (item.thumbnailUrl || item.thumbnail_url || item.image_url || '').trim();
+      if (isVideo && (!effectiveThumbnailUrl || effectiveThumbnailUrl.startsWith('blob:') || effectiveThumbnailUrl.startsWith('data:'))) {
+        const ytId = parseYouTubeVideoId(url);
+        if (ytId) {
+          effectiveThumbnailUrl = getYouTubeThumbnailUrl(ytId);
+        }
+      }
+
+      const effectiveUnit = typeof item.unit === 'string' ? item.unit.trim() : '';
+      const effectiveTopic = typeof item.topic === 'string' ? item.topic.trim() : '';
+      const effectiveTags = Array.isArray(item.tags)
+        ? item.tags.map((t) => String(t).trim()).filter(Boolean)
+        : [];
+      const effectiveUsageRights = typeof item.usageRights === 'string' ? item.usageRights.trim() : '';
+      const effectiveVideoDuration = isVideo && typeof item.videoDuration === 'string' ? item.videoDuration.trim() : '';
 
       const row: Record<string, unknown> = {
         id,
         title: item.title || 'مورد تعليمي بدون عنوان',
         description: item.description || '',
-        type: item.resourceType || item.type || (isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : 'محاكاة'),
+        type: item.resourceType || item.type || (isPdf ? 'ملف PDF' : isPptx ? 'عرض تقديمي' : isVideo ? 'فيديو تعليمي' : 'محاكاة'),
         subject: subjectName,
         grade: gradeName,
         url,
@@ -568,39 +772,54 @@ export const supabaseResourceService = {
         row.author_name = effectiveAuthorName;
       }
 
-      if (effectiveThumbnailUrl && !effectiveThumbnailUrl.startsWith('data:image')) {
+      if (effectiveThumbnailUrl && !effectiveThumbnailUrl.startsWith('data:image') && !effectiveThumbnailUrl.startsWith('blob:')) {
         row.thumbnail_url = effectiveThumbnailUrl;
       }
 
-      const { data, error, status } = await executeWithSchemaFallback(
-        (targetRow) => supabase.from('resources').insert(targetRow).select().maybeSingle(),
-        row
-      );
+      if (resolvedVideoSourceForRow) {
+        row.video_source = resolvedVideoSourceForRow;
+      }
+
+      if (effectiveVideoDuration) {
+        row.video_duration = effectiveVideoDuration;
+      }
+
+      if (effectiveUnit) {
+        row.unit = effectiveUnit;
+      }
+
+      if (effectiveTopic) {
+        row.topic = effectiveTopic;
+      }
+
+      if (effectiveTags.length > 0) {
+        row.tags = effectiveTags;
+      }
+
+      if (effectiveUsageRights) {
+        row.usage_rights = effectiveUsageRights;
+      }
+
+      const { data, error, status } = await supabase
+        .from('resources')
+        .insert(row)
+        .select()
+        .maybeSingle();
 
       if (error) {
         console.error('Supabase INSERT rejected:', error, 'status:', status);
-        const detailedMsg = `[Status ${status || 'N/A'}${error.code ? ` - Code ${error.code}` : ''}] ${error.message}`;
-        return { data: null, savedToSupabase: false, error: detailedMsg };
+        return { data: null, savedToSupabase: false, error: formatSupabaseMutationError(error, status) };
       }
 
-      if (data) {
+      if (data && (data as Record<string, unknown>).id) {
         const mapped = fromSupabaseRow(data as Record<string, unknown>);
-        if (effectiveThumbnailUrl && (!mapped.thumbnailUrl || mapped.thumbnailUrl.includes('images.unsplash.com'))) {
-          mapped.thumbnailUrl = effectiveThumbnailUrl;
-          mapped.thumbnail_url = effectiveThumbnailUrl;
-          mapped.image_url = effectiveThumbnailUrl;
-        }
-        if (effectiveAuthorName && mapped.authorName === 'مكتبة العلوم الرقمية') {
-          mapped.authorName = effectiveAuthorName;
-          mapped.author = effectiveAuthorName;
-        }
         return { data: mapped, savedToSupabase: true };
       }
 
       return {
         data: null,
         savedToSupabase: false,
-        error: `[Status ${status || 200}] لم يتم تأكيد حفظ المورد في قاعدة البيانات.`
+        error: `[Status ${status || 200}] لم يتم تأكيد إرجاع سجل محفوظ من قاعدة البيانات.`
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -645,8 +864,7 @@ export const supabaseResourceService = {
         };
       }
 
-      // Build payload strictly with confirmed columns:
-      // title, description, subject, grade, type, url, download_url, status, published_at, user_id
+      // Build payload with confirmed + extended columns in public.resources
       const partialRow: Record<string, unknown> = {};
       if (updates.title !== undefined) partialRow.title = updates.title;
       if (updates.description !== undefined) partialRow.description = updates.description;
@@ -662,19 +880,67 @@ export const supabaseResourceService = {
         partialRow.grade = gradeName;
       }
 
+      const isVideoUpdate = isVideoResource(updates);
+      let resolvedVideoFromUpdate: ReturnType<typeof resolveVideoSource> | null = null;
+
       if (updates.url !== undefined || updates.fileUrl !== undefined) {
-        partialRow.url = updates.url || updates.fileUrl;
-      } else if (updates.htmlContent !== undefined && updates.htmlContent.trim().length > 0) {
+        const candidateUrl = updates.url || updates.fileUrl;
+        if (isVideoUpdate && candidateUrl) {
+          resolvedVideoFromUpdate = resolveVideoSource({ url: candidateUrl, videoSource: updates.videoSource }, updates.videoSource);
+          if (!resolvedVideoFromUpdate.valid) {
+            return {
+              data: null,
+              savedToSupabase: false,
+              error: resolvedVideoFromUpdate.error || 'رابط أو ملف الفيديو غير صالح.'
+            };
+          }
+          partialRow.url = resolvedVideoFromUpdate.originalUrl;
+          partialRow.download_url = resolvedVideoFromUpdate.isDownloadable ? resolvedVideoFromUpdate.originalUrl : null;
+          if (
+            updates.videoSource === undefined &&
+            resolvedVideoFromUpdate.sourceType !== 'unsupported' &&
+            resolvedVideoFromUpdate.sourceType !== 'invalid'
+          ) {
+            partialRow.video_source = resolvedVideoFromUpdate.sourceType;
+          }
+        } else {
+          partialRow.url = candidateUrl;
+        }
+      } else if (!isVideoUpdate && updates.htmlContent !== undefined && updates.htmlContent.trim().length > 0) {
         partialRow.url = 'data:text/html;charset=utf-8,' + encodeURIComponent(updates.htmlContent);
       }
 
-      if (updates.download_url !== undefined && typeof updates.download_url === 'string') {
-        partialRow.download_url = updates.download_url;
-      } else if (partialRow.url && typeof partialRow.url === 'string' && partialRow.url.startsWith('http') && !partialRow.url.startsWith('https://images.unsplash.com')) {
-        partialRow.download_url = partialRow.url;
+      if (!isVideoUpdate) {
+        if (updates.download_url !== undefined && typeof updates.download_url === 'string') {
+          partialRow.download_url = updates.download_url;
+        } else if (partialRow.url && typeof partialRow.url === 'string' && partialRow.url.startsWith('http') && !partialRow.url.startsWith('https://images.unsplash.com')) {
+          partialRow.download_url = partialRow.url;
+        }
       }
 
-      // Author name support (maps to confirmed author_name column in Supabase public.resources)
+      // Extended metadata columns in public.resources
+      if (updates.videoSource !== undefined) {
+        partialRow.video_source = updates.videoSource || null;
+      }
+      if (updates.videoDuration !== undefined) {
+        partialRow.video_duration = updates.videoDuration.trim() || null;
+      }
+      if (updates.unit !== undefined) {
+        partialRow.unit = updates.unit.trim() || null;
+      }
+      if (updates.topic !== undefined) {
+        partialRow.topic = updates.topic.trim() || null;
+      }
+      if (updates.tags !== undefined) {
+        partialRow.tags = Array.isArray(updates.tags)
+          ? updates.tags.map((t) => String(t).trim()).filter(Boolean)
+          : [];
+      }
+      if (updates.usageRights !== undefined) {
+        partialRow.usage_rights = updates.usageRights.trim() || null;
+      }
+
+      // Author name support (maps to author_name column in Supabase public.resources)
       const authorVal = updates.authorName !== undefined
         ? updates.authorName
         : (updates as any).author_name !== undefined
@@ -684,14 +950,16 @@ export const supabaseResourceService = {
         partialRow.author_name = authorVal.trim();
       }
 
-      // Thumbnail URL support (maps to confirmed thumbnail_url column in Supabase public.resources)
+      // Thumbnail URL support (maps to thumbnail_url column in Supabase public.resources)
       const thumbVal = updates.thumbnailUrl !== undefined
         ? updates.thumbnailUrl
         : (updates as any).thumbnail_url !== undefined
         ? (updates as any).thumbnail_url
         : (updates as any).image_url;
-      if (thumbVal !== undefined && typeof thumbVal === 'string' && thumbVal.trim().length > 0 && !thumbVal.startsWith('data:image')) {
+      if (thumbVal !== undefined && typeof thumbVal === 'string' && thumbVal.trim().length > 0 && !thumbVal.startsWith('data:image') && !thumbVal.startsWith('blob:')) {
         partialRow.thumbnail_url = thumbVal.trim();
+      } else if (resolvedVideoFromUpdate?.autoThumbnailUrl && !partialRow.thumbnail_url) {
+        partialRow.thumbnail_url = resolvedVideoFromUpdate.autoThumbnailUrl;
       }
 
       // Status & published_at columns
@@ -720,26 +988,21 @@ export const supabaseResourceService = {
         };
       }
 
-      const { data, error, status } = await executeWithSchemaFallback(
-        (targetRow) => supabase.from('resources').update(targetRow).eq('id', id).select().maybeSingle(),
-        partialRow
-      );
+      const { data, error, status } = await supabase
+        .from('resources')
+        .update(partialRow)
+        .eq('id', id)
+        .select()
+        .maybeSingle();
 
       if (error) {
         console.error('Supabase UPDATE rejected:', error, 'status:', status);
-        const detailedMsg = `[Status ${status || 'N/A'}${error.code ? ` - Code ${error.code}` : ''}] ${error.message}`;
-        return { data: null, savedToSupabase: false, error: detailedMsg };
+        return { data: null, savedToSupabase: false, error: formatSupabaseMutationError(error, status) };
       }
 
-      if (data) {
+      if (data && (data as Record<string, unknown>).id) {
         const mapped = fromSupabaseRow(data as Record<string, unknown>);
-        const effectiveThumb = updates.thumbnailUrl || (updates as any).thumbnail_url || (updates as any).image_url;
-        if (effectiveThumb) {
-          mapped.thumbnailUrl = effectiveThumb;
-          mapped.thumbnail_url = effectiveThumb;
-          mapped.image_url = effectiveThumb;
-        }
-        return { data: { ...mapped, ...updates }, savedToSupabase: true };
+        return { data: mapped, savedToSupabase: true };
       }
 
       return {
@@ -789,18 +1052,19 @@ export const supabaseResourceService = {
         published_at: now
       };
 
-      const { data, error, status } = await executeWithSchemaFallback(
-        (targetRow) => supabase.from('resources').update(targetRow).eq('id', id).select().maybeSingle(),
-        payload
-      );
+      const { data, error, status } = await supabase
+        .from('resources')
+        .update(payload)
+        .eq('id', id)
+        .select()
+        .maybeSingle();
 
       if (error) {
         console.error('Supabase PUBLISH rejected:', error, 'status:', status);
-        const detailedMsg = `[Status ${status || 'N/A'}${error.code ? ` - Code ${error.code}` : ''}] ${error.message}`;
-        return { data: null, savedToSupabase: false, error: detailedMsg };
+        return { data: null, savedToSupabase: false, error: formatSupabaseMutationError(error, status) };
       }
 
-      if (!data) {
+      if (!data || !(data as Record<string, unknown>).id) {
         return {
           data: null,
           savedToSupabase: false,
@@ -850,20 +1114,22 @@ export const supabaseResourceService = {
         published_at: null
       };
 
-      const { data, error, status } = await executeWithSchemaFallback(
-        (targetRow) => supabase.from('resources').update(targetRow).eq('id', id).select().maybeSingle(),
-        payload
-      );
+      const { data, error, status } = await supabase
+        .from('resources')
+        .update(payload)
+        .eq('id', id)
+        .select()
+        .maybeSingle();
 
       if (error) {
         return {
           data: null,
           savedToSupabase: false,
-          error: `[Status ${status || 'N/A'}] ${error.message}`
+          error: formatSupabaseMutationError(error, status)
         };
       }
 
-      if (!data) {
+      if (!data || !(data as Record<string, unknown>).id) {
         return {
           data: null,
           savedToSupabase: false,

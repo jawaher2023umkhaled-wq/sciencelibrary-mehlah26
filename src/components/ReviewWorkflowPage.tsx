@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useResources } from '../context/ResourceContext';
 import { useAuth } from '../context/AuthContext';
-import { ResourceItem, ResourceStatus, isAdminRole } from '../types';
+import { ResourceItem, ResourceStatus, isAdminRole, isVideoResource } from '../types';
 import {
   ClipboardCheck,
   CheckCircle2,
@@ -228,13 +228,13 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
                     <span>معاينة</span>
                   </button>
 
-                  {res.htmlContent && (
+                  {(res.htmlContent || isVideoResource(res)) && (
                     <button
                       onClick={() => onLaunch(res)}
                       className="px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5 fill-sky-600" />
-                      <span>تشغيل المحاكاة</span>
+                      <span>{isVideoResource(res) ? 'عرض الفيديو' : 'تشغيل المحاكاة'}</span>
                     </button>
                   )}
 

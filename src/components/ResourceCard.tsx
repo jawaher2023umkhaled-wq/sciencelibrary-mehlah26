@@ -1,5 +1,5 @@
 import React from 'react';
-import { ResourceItem, isResourceInteractive } from '../types';
+import { ResourceItem, isResourceInteractive, isVideoResource } from '../types';
 import { useResources } from '../context/ResourceContext';
 import {
   Star,
@@ -8,7 +8,8 @@ import {
   Play,
   FileText,
   User,
-  ExternalLink
+  ExternalLink,
+  Video
 } from 'lucide-react';
 
 interface ResourceCardProps {
@@ -56,11 +57,14 @@ export const ResourceCard: React.FC<ResourceCardProps> = ({
         return <span className="bg-rose-100 text-rose-800 text-[10px] font-bold px-2 py-0.5 rounded-full">مرفوض</span>;
       case 'approved':
         return <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2 py-0.5 rounded-full">معتمد</span>;
+      case 'published':
+        return isVideo ? <span className="bg-emerald-100 text-emerald-800 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-200">منشور</span> : null;
       default:
         return null;
     }
   };
 
+  const isVideo = isVideoResource(resource);
   const isInteractive = isResourceInteractive(resource);
 
   return (
@@ -77,10 +81,28 @@ export const ResourceCard: React.FC<ResourceCardProps> = ({
         {/* Gradient Overlay */}
         <div className="absolute inset-0 bg-gradient-to-t from-slate-900/60 via-transparent to-transparent"></div>
 
+        {/* Center Video Play Indicator */}
+        {isVideo && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleLaunch();
+            }}
+            aria-label={`عرض الفيديو: ${resource.title}`}
+            className="absolute inset-0 flex items-center justify-center cursor-pointer"
+          >
+            <span className="w-11 h-11 rounded-full bg-sky-600/90 hover:bg-sky-500 text-white flex items-center justify-center shadow-lg shadow-slate-900/40 group-hover:scale-110 transition-transform">
+              <Play className="w-5 h-5 fill-white" />
+            </span>
+          </button>
+        )}
+
         {/* Top Floating Badges */}
         <div className="absolute top-3 right-3 left-3 flex items-center justify-between">
-          <span className="bg-white/95 backdrop-blur-md text-sky-800 text-xs font-extrabold px-3 py-1 rounded-full shadow-xs">
-            {resource.resourceType}
+          <span className="bg-white/95 backdrop-blur-md text-sky-800 text-xs font-extrabold px-3 py-1 rounded-full shadow-xs inline-flex items-center gap-1">
+            {isVideo && <Video className="w-3.5 h-3.5 text-sky-600" />}
+            <span>{resource.resourceType}</span>
           </span>
 
           <div className="flex items-center gap-1.5">
@@ -178,7 +200,15 @@ export const ResourceCard: React.FC<ResourceCardProps> = ({
               <span>تفاصيل</span>
             </button>
 
-            {isInteractive ? (
+            {isVideo ? (
+              <button
+                onClick={handleLaunch}
+                className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-600 hover:from-sky-600 hover:to-cyan-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs shadow-sky-500/20 transition-all cursor-pointer hover:shadow-md"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" />
+                <span>عرض الفيديو</span>
+              </button>
+            ) : isInteractive ? (
               <button
                 onClick={handleLaunch}
                 className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-600 hover:from-sky-600 hover:to-cyan-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-xs shadow-sky-500/20 transition-all cursor-pointer hover:shadow-md"

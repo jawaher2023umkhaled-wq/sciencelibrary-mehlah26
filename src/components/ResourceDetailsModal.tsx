@@ -1,11 +1,13 @@
 import React, { useState, useMemo } from 'react';
-import { ResourceItem, isAdminRole, isResourceInteractive, isPdfResource, isPptxResource } from '../types';
+import { ResourceItem, isAdminRole, isResourceInteractive, isPdfResource, isPptxResource, isVideoResource } from '../types';
 import { useResources } from '../context/ResourceContext';
 import { useAuth } from '../context/AuthContext';
 import { getSimulationContent, generateInteractiveSimulationShell } from '../data/simulations';
 import { ErrorBoundary } from './ErrorBoundary';
 import { PdfViewer } from './PdfViewer';
 import { PptxViewer } from './PptxViewer';
+import { VideoPlayer } from './VideoPlayer';
+import { resolveVideoSource } from '../utils/videoUtils';
 import {
   X,
   Play,
@@ -69,7 +71,16 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
 
   const isPdf = useMemo(() => Boolean(resource && isPdfResource(resource)), [resource]);
   const isPptx = useMemo(() => Boolean(resource && isPptxResource(resource)), [resource]);
-  const isInteractive = useMemo(() => Boolean(resource && !isPdf && !isPptx && isResourceInteractive(resource)), [resource, isPdf, isPptx]);
+  const isVideo = useMemo(() => Boolean(resource && !isPdf && !isPptx && isVideoResource(resource)), [resource, isPdf, isPptx]);
+  const isInteractive = useMemo(() => Boolean(resource && !isPdf && !isPptx && !isVideo && isResourceInteractive(resource)), [resource, isPdf, isPptx, isVideo]);
+  const videoResolved = useMemo(
+    () => (resource && isVideo ? resolveVideoSource(resource, resource.videoSource) : null),
+    [resource, isVideo]
+  );
+  const videoActualUrl = useMemo(() => {
+    if (!resource || !isVideo) return '';
+    return videoResolved?.originalUrl || resource.url || resource.fileUrl || resource.file_url || resource.download_url || '';
+  }, [resource, isVideo, videoResolved]);
   const pdfActualUrl = useMemo(() => {
     if (!resource || !isPdf) return '';
     return resource.download_url || resource.url || resource.fileUrl || resource.file_url || '';
@@ -97,7 +108,7 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
   }, [resource, isPptx]);
 
   const previewHtml = useMemo(() => {
-    if (!resource || typeof resource !== 'object' || isPdf || isPptx) return null;
+    if (!resource || typeof resource !== 'object' || isPdf || isPptx || isVideo) return null;
 
     const directHtml = resource.htmlContent || resource.html_content;
     if (directHtml && typeof directHtml === 'string' && directHtml.trim().length > 0) return directHtml;
@@ -132,7 +143,7 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
       return generateInteractiveSimulationShell(resource);
     }
     return null;
-  }, [resource, isInteractive, isPdf, isPptx]);
+  }, [resource, isInteractive, isPdf, isPptx, isVideo]);
 
   // Safe early exit if modal is not open, AFTER all hooks have executed
   if (!isOpen) {
@@ -291,13 +302,14 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
                   alt={safeTitle}
                   className="w-full h-full object-cover"
                 />
-                {isInteractive && (
+                {(isInteractive || isVideo) && (
                   <div className="absolute inset-0 bg-slate-900/40 flex items-center justify-center">
                     <button
                       onClick={() => {
                         onClose();
                         onLaunch(resource);
                       }}
+                      title={isVideo ? 'عرض الفيديو' : 'تشغيل المحاكاة'}
                       className="w-14 h-14 rounded-full bg-sky-500 hover:bg-sky-600 text-white flex items-center justify-center shadow-lg transform hover:scale-110 transition-all cursor-pointer"
                     >
                       <Play className="w-6 h-6 fill-white ml-0.5" />
@@ -375,6 +387,17 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
                       <BookOpen className="w-4 h-4" />
                       <span>فتح مستند PDF</span>
                     </a>
+                  ) : isVideo ? (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onLaunch(resource);
+                      }}
+                      className="flex-1 min-w-[140px] py-2.5 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-600 hover:from-sky-600 hover:to-cyan-700 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-sky-500/20 transition-all cursor-pointer"
+                    >
+                      <Play className="w-4 h-4 fill-white" />
+                      <span>عرض الفيديو</span>
+                    </button>
                   ) : isInteractive ? (
                     <button
                       onClick={() => {
@@ -396,13 +419,25 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
                     </button>
                   )}
 
-                  <button
-                    onClick={() => downloadResource(resource)}
-                    className="py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>تحميل المورد</span>
-                  </button>
+                  {resource?.allowDownload !== false && (!isVideo || videoResolved?.isDownloadable) ? (
+                    <button
+                      onClick={() => downloadResource(resource)}
+                      className="py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>{isVideo ? 'تحميل الفيديو' : 'تحميل المورد'}</span>
+                    </button>
+                  ) : isVideo && videoActualUrl.startsWith('http') ? (
+                    <a
+                      href={videoActualUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <ExternalLink className="w-4 h-4" />
+                      <span>فتح المصدر الأصلي</span>
+                    </a>
+                  ) : null}
 
                   <button
                     onClick={() => toggleFavorite(safeId)}
@@ -563,11 +598,60 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
                     </button>
                   </div>
                 </div>
-              ) : resource?.previewType === 'video' ? (
-                <div className="rounded-xl overflow-hidden bg-black text-white text-center p-6">
-                  <Video className="w-12 h-12 text-sky-400 mx-auto mb-2" />
-                  <p className="text-xs font-bold">فيديو تعليمي عالي الدقة</p>
-                  <p className="text-[11px] text-slate-400 mt-1">مشغل الفيديو التعليمي جاهز للعرض</p>
+              ) : (isVideo || resource?.previewType === 'video') ? (
+                <div className="space-y-3">
+                  <VideoPlayer
+                    url={videoActualUrl}
+                    title={safeTitle}
+                    posterUrl={safeThumbnail}
+                    videoSource={resource?.videoSource}
+                    allowDownload={resource?.allowDownload !== false && Boolean(videoResolved?.isDownloadable)}
+                    onDownload={() => downloadResource(resource)}
+                    className="w-full"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-white rounded-xl border border-slate-200 text-xs">
+                    <div className="flex items-center gap-2.5 text-slate-700 font-bold min-w-0">
+                      <Video className="w-4 h-4 text-sky-600 shrink-0" />
+                      <span className="truncate max-w-xs">{videoResolved?.providerLabel || 'فيديو تعليمي'}</span>
+                      {resource?.videoDuration && (
+                        <span className="text-[11px] text-slate-400 font-normal shrink-0">({resource.videoDuration})</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onLaunch(resource);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-white" />
+                        <span>فتح في المشغل الكامل</span>
+                      </button>
+                      {videoActualUrl && videoActualUrl.startsWith('http') && (
+                        <a
+                          href={videoActualUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 font-bold text-xs flex items-center gap-1.5 transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>فتح في نافذة جديدة</span>
+                        </a>
+                      )}
+                      {resource?.allowDownload !== false && videoResolved?.isDownloadable && (
+                        <button
+                          type="button"
+                          onClick={() => downloadResource(resource)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>تحميل الفيديو</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               ) : (
                 <div className="p-4 bg-white rounded-xl border border-slate-200 flex items-center justify-between">

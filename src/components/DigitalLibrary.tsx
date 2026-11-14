@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { useResources } from '../context/ResourceContext';
 import { GRADES as DEFAULT_GRADES, SUBJECTS as DEFAULT_SUBJECTS } from '../data/initialData';
-import { ResourceItem, LibraryFilterState, isResourceInteractive } from '../types';
+import { ResourceItem, LibraryFilterState, isResourceInteractive, isVideoResource } from '../types';
 import { ResourceCard } from './ResourceCard';
 import {
   Search,
@@ -177,6 +177,21 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
       result = result.filter(r => normalizeArabic(r.topic || '').includes(top));
     }
 
+    // Keyword / Tags filter
+    if (filters.keyword && filters.keyword.trim()) {
+      const kw = normalizeArabic(filters.keyword.trim());
+      result = result.filter(r => {
+        const tagsJoined = (r.tags || []).map(t => normalizeArabic(t)).join(' ');
+        const conceptsJoined = (r.scientificConcepts || []).map(c => normalizeArabic(c)).join(' ');
+        return (
+          tagsJoined.includes(kw) ||
+          conceptsJoined.includes(kw) ||
+          normalizeArabic(r.title).includes(kw) ||
+          normalizeArabic(r.description).includes(kw)
+        );
+      });
+    }
+
     // Pedagogical Category filter
     if (filters.category) {
       result = result.filter(r =>
@@ -229,6 +244,7 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
     filters.resourceType ||
     filters.unit ||
     filters.topic ||
+    filters.keyword ||
     filters.category ||
     filters.minRating > 0
   );
@@ -449,7 +465,7 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
 
         {/* Collapsible Advanced Filters Row */}
         {showAdvancedFilters && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 pt-3 border-t border-slate-100 animate-in fade-in">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-3 border-t border-slate-100 animate-in fade-in">
             <div>
               <label className="block text-[11px] font-bold text-slate-500 mb-1">الوحدة التعليمية</label>
               <input
@@ -474,6 +490,20 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
                   setCurrentPage(1);
                 }}
                 placeholder="ابحث حسب اسم الدرس (مثل: رذرفورد، تفاعلات الفلزات)..."
+                className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-sky-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-500 mb-1">الكلمات المفتاحية / الوسوم</label>
+              <input
+                type="text"
+                value={filters.keyword || ''}
+                onChange={(e) => {
+                  setFilters({ keyword: e.target.value });
+                  setCurrentPage(1);
+                }}
+                placeholder="مثال: فيديو، فيزياء، تفاعل..."
                 className="w-full px-3 py-2 bg-slate-50 rounded-xl border border-slate-200 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-sky-500"
               />
             </div>
@@ -545,6 +575,13 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-800 border border-slate-200">
                 <span>الدرس: {filters.topic}</span>
                 <X className="w-3 h-3 cursor-pointer hover:text-slate-950" onClick={() => setFilters({ topic: '' })} />
+              </span>
+            )}
+
+            {filters.keyword && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-cyan-100 text-cyan-800 border border-cyan-200">
+                <span>كلمة مفتاحية: {filters.keyword}</span>
+                <X className="w-3 h-3 cursor-pointer hover:text-cyan-950" onClick={() => setFilters({ keyword: '' })} />
               </span>
             )}
 
@@ -686,6 +723,7 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
               <tbody className="divide-y divide-slate-100">
                 {paginatedResources.map(resource => {
                   const isInteractive = isResourceInteractive(resource);
+                  const isVideo = isVideoResource(resource);
                   return (
                     <tr key={resource.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="py-3 px-4">
@@ -749,11 +787,11 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
                               <Edit className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          {isInteractive ? (
+                          {(isInteractive || isVideo) ? (
                             <button
                               onClick={() => onLaunch(resource)}
                               className="p-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white cursor-pointer shadow-2xs"
-                              title="تشغيل المحاكاة"
+                              title={isVideo ? 'عرض الفيديو' : 'تشغيل المحاكاة'}
                             >
                               <Play className="w-3.5 h-3.5 fill-white" />
                             </button>
@@ -780,6 +818,7 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {paginatedResources.map(resource => {
             const isInteractive = isResourceInteractive(resource);
+            const isVideo = isVideoResource(resource);
             return (
               <div
                 key={resource.id}
@@ -811,14 +850,14 @@ export const DigitalLibrary: React.FC<DigitalLibraryProps> = ({
                     </span>
                   </div>
                 </div>
-                {isInteractive && (
+                {(isInteractive || isVideo) && (
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
                       onLaunch(resource);
                     }}
                     className="p-2 rounded-xl bg-sky-500 hover:bg-sky-600 text-white shrink-0 shadow-2xs"
-                    title="تشغيل"
+                    title={isVideo ? 'عرض الفيديو' : 'تشغيل'}
                   >
                     <Play className="w-3.5 h-3.5 fill-white" />
                   </button>

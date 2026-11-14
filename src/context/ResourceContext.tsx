@@ -12,8 +12,10 @@ import {
   SubjectItem,
   AuditLogItem,
   isPdfResource,
-  isPptxResource
+  isPptxResource,
+  isVideoResource
 } from '../types';
+import { resolveVideoSource } from '../utils/videoUtils';
 import { storageService } from '../services/storageService';
 import { supabase } from '../services/supabase';
 import { supabaseResourceService, generateUuid, isValidUuid } from '../services/supabaseResourceService';
@@ -117,6 +119,7 @@ const DEFAULT_FILTERS: LibraryFilterState = {
   resourceType: '',
   unit: '',
   topic: '',
+  keyword: '',
   author: '',
   minRating: 0,
   sortBy: 'newest'
@@ -152,20 +155,25 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isSupabaseLive, setIsSupabaseLive] = useState<boolean>(false);
   const [isSyncingWithSupabase, setIsSyncingWithSupabase] = useState<boolean>(false);
 
-  // Requirement 3: Always fetch the latest live records directly from Supabase on platform load
+  // Always fetch the latest live records directly from Supabase on platform load
   const reloadLiveResources = async () => {
     setIsSyncingWithSupabase(true);
     try {
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.removeItem('maktabat_aloloom_resources_v2');
+        } catch {
+          // Ignore storage cleanup error
+        }
+      }
       const { data, isLive, error } = await supabaseResourceService.fetchLiveResources();
       if (isLive) {
         // Real database records directly populate the UI from Supabase public.resources
         setResources(data);
-        storageService.saveResources(data);
         setIsSupabaseLive(true);
       } else {
         console.error('Supabase fetch live error:', error);
         setIsSupabaseLive(false);
-        // Do not use mock or unverified local data if Supabase reports error
         setResources([]);
         if (error) {
           showToast(`تنبيه جلب البيانات من Supabase: ${error}`, 'error');
@@ -183,13 +191,14 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const syncAllWithSupabase = async (): Promise<number> => {
     setIsSyncingWithSupabase(true);
     try {
-      const currentList = resources.length > 0 ? resources : storageService.getResources();
+      const currentList = resources;
+      if (currentList.length === 0) return 0;
       const res = await supabaseResourceService.syncBatchToSupabase(currentList);
       if (res.count > 0) {
         setIsSupabaseLive(true);
         showToast(`تمت مزامنة وحفظ ${res.count} مورد بنجاح في جدول Supabase`, 'success');
       } else if (res.error) {
-        showToast(`تنبيه Supabase: ${res.error} (يرجى تنفيذ ملف SQL في لوحة Supabase)`, 'warning');
+        showToast(`تنبيه Supabase: ${res.error}`, 'warning');
       }
       return res.count;
     } finally {
@@ -297,16 +306,18 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const openResource = (resource: ResourceItem) => {
-    storageService.incrementUsage(resource.id, 'open');
-    setActiveResource(resource);
-    refreshResources();
+    const nextCount = (resource.usageCount || 0) + 1;
+    const updatedView = { ...resource, usageCount: nextCount };
+    setResources(prev => prev.map(r => (r.id === resource.id ? { ...r, usageCount: nextCount } : r)));
+    setActiveResource(updatedView);
   };
 
   const launchResource = (resource: ResourceItem) => {
-    storageService.incrementUsage(resource.id, 'launch');
-    setSandboxResource(resource);
+    const nextCount = (resource.usageCount || 0) + 1;
+    const updatedView = { ...resource, usageCount: nextCount };
+    setResources(prev => prev.map(r => (r.id === resource.id ? { ...r, usageCount: nextCount } : r)));
+    setSandboxResource(updatedView);
     setIsSandboxOpen(true);
-    refreshResources();
   };
 
   const closeSandbox = () => {
@@ -321,7 +332,6 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     const isFav = storageService.toggleFavorite(user.id, resourceId);
     setFavorites(storageService.getFavorites(user.id));
-    refreshResources();
     if (isFav) {
       showToast('تمت إضافة المورد إلى المفضلة', 'success');
     } else {
@@ -334,11 +344,17 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       showToast('يرجى تسجيل الدخول لتقييم المورد', 'warning');
       return;
     }
-    storageService.rateResource(user.id, resourceId, score);
-    refreshResources();
-    if (activeResource && activeResource.id === resourceId) {
-      const updated = storageService.getResourceById(resourceId);
-      if (updated) setActiveResource(updated);
+    const target = resources.find(r => r.id === resourceId);
+    if (target) {
+      const currentCount = target.ratingCount || 0;
+      const currentAvg = target.ratingAverage || 0;
+      const nextCount = currentCount + 1;
+      const nextAvg = Math.round(((currentAvg * currentCount + score) / nextCount) * 10) / 10;
+      const updated = { ...target, ratingAverage: nextAvg, ratingCount: nextCount };
+      setResources(prev => prev.map(r => (r.id === resourceId ? updated : r)));
+      if (activeResource && activeResource.id === resourceId) {
+        setActiveResource(updated);
+      }
     }
     showToast('شكراً لك، تم تسجيل تقييمك بنجاح', 'success');
   };
@@ -408,23 +424,19 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setResources(prev => [savedRecord, ...prev.filter(r => r.id !== savedRecord.id)]);
       setIsSupabaseLive(true);
 
-      // Keep cache in sync only after confirmed database save
-      const currentList = storageService.getResources().filter(r => r.id !== savedRecord.id);
-      storageService.saveResources([savedRecord, ...currentList]);
-
       // Audit log
       storageService.addAuditLog({
         actorId: authUserId,
         userId: authUserId,
-        actorName: preparedResource.authorName,
-        action: effectiveStatus === 'published' ? 'publish' : 'submit',
+        actorName: savedRecord.authorName || preparedResource.authorName,
+        action: savedRecord.status === 'published' ? 'publish' : 'submit',
         resourceId: savedRecord.id,
         resourceTitle: savedRecord.title,
-        details: effectiveStatus === 'published' ? 'إنشاء المورد ونشره مباشرة كمسؤول' : 'إنشاء المورد وإرساله للتحكيم (قيد المراجعة)'
+        details: savedRecord.status === 'published' ? 'إنشاء المورد ونشره مباشرة كمسؤول' : 'إنشاء المورد وإرساله للتحكيم (قيد المراجعة)'
       });
 
       // Notification
-      if (effectiveStatus === 'pending') {
+      if (savedRecord.status === 'pending') {
         const notifPayload = {
           userId: authUserId,
           title: 'تم إرسال المورد للمراجعة',
@@ -433,12 +445,11 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           type: 'info' as const
         };
         supabaseNotificationService.addNotification(notifPayload).catch(console.warn);
-        storageService.addNotification(notifPayload);
         refreshNotifications();
       }
 
       showToast(
-        effectiveStatus === 'published'
+        savedRecord.status === 'published'
           ? 'تم حفظ ونشر المورد بنجاح في قاعدة بيانات Supabase'
           : 'تم حفظ المورد وإرساله للمراجعة بنجاح في قاعدة بيانات Supabase (قيد المراجعة)',
         'success'
@@ -446,9 +457,8 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return savedRecord;
     } else {
       console.error('Supabase create persistence failure:', error);
-      // Ensure the resource is NOT in UI state and NOT in cache
+      // Ensure the resource is NOT in UI state
       setResources(prev => prev.filter(r => r.id !== newId));
-      storageService.deleteResource(newId);
       const actionableError = error || 'تعذر حفظ المورد في Supabase.';
       lastCreateErrorHolder = actionableError;
       showToast(`فشل حفظ المورد في Supabase: ${actionableError}`, 'error');
@@ -476,69 +486,22 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } : {})
     };
 
-    // Confirmed columns in public.resources:
-    // id, title, description, subject, grade, type, url, download_url, created_at, status, user_id, published_at, author_name, thumbnail_url
-    const hasDatabaseColumns =
-      updates.title !== undefined ||
-      updates.description !== undefined ||
-      updates.subjectName !== undefined ||
-      updates.subjectId !== undefined ||
-      updates.gradeName !== undefined ||
-      updates.gradeId !== undefined ||
-      updates.resourceType !== undefined ||
-      updates.type !== undefined ||
-      updates.htmlContent !== undefined ||
-      updates.fileUrl !== undefined ||
-      updates.status !== undefined ||
-      (updates as any).publishedAt !== undefined ||
-      (updates as any).published_at !== undefined ||
-      (updates as any).url !== undefined ||
-      (updates as any).download_url !== undefined ||
-      updates.authorName !== undefined ||
-      updates.author !== undefined ||
-      (updates as any).author_name !== undefined ||
-      updates.thumbnailUrl !== undefined ||
-      (updates as any).thumbnail_url !== undefined ||
-      (updates as any).image_url !== undefined;
-
-    // Direct persistence to Supabase resources table if DB columns are modified
-    if (hasDatabaseColumns) {
-      const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.updateResource(id, normalizedUpdates);
-      if (savedToSupabase && savedRecord) {
-        setIsSupabaseLive(true);
-        const finalRecord: ResourceItem = {
-          ...previousResource,
-          ...savedRecord,
-          ...normalizedUpdates
-        };
-
-        storageService.updateResource(id, finalRecord);
-
-        setResources(prev => prev.map(r => r.id === id ? finalRecord : r));
-        if (activeResource && activeResource.id === id) {
-          setActiveResource(finalRecord);
-        }
-        refreshNotifications();
-        showToast('تم تحديث بيانات المورد في Supabase بنجاح', 'success');
-        return { success: true, data: finalRecord };
-      } else {
-        console.error('Supabase update persistence failure:', error);
-        const actionableError = error || 'لم يتم تحديث أي سجل في قاعدة البيانات (matched 0 rows). قد تكون سياسة RLS تمنع التحديث للحساب الحالي أو أن المورد غير موجود.';
-        showToast(`فشل تحديث المورد في Supabase: ${actionableError}`, 'error');
-        return { success: false, error: actionableError };
-      }
-    } else {
-      const optimisticResource: ResourceItem = {
-        ...previousResource,
-        ...normalizedUpdates
-      };
-      storageService.updateResource(id, optimisticResource);
-      setResources(prev => prev.map(r => r.id === id ? optimisticResource : r));
+    // Direct persistence to Supabase public.resources table (all resource metadata columns)
+    const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.updateResource(id, normalizedUpdates);
+    if (savedToSupabase && savedRecord) {
+      setIsSupabaseLive(true);
+      setResources(prev => prev.map(r => (r.id === id ? savedRecord : r)));
       if (activeResource && activeResource.id === id) {
-        setActiveResource(optimisticResource);
+        setActiveResource(savedRecord);
       }
       refreshNotifications();
-      return { success: true, data: optimisticResource };
+      showToast('تم تحديث بيانات المورد في Supabase بنجاح', 'success');
+      return { success: true, data: savedRecord };
+    } else {
+      console.error('Supabase update persistence failure:', error);
+      const actionableError = error || 'لم يتم تحديث أي سجل في قاعدة البيانات (matched 0 rows). قد تكون سياسة RLS تمنع التحديث للحساب الحالي أو أن المورد غير موجود.';
+      showToast(`فشل تحديث المورد في Supabase: ${actionableError}`, 'error');
+      return { success: false, error: actionableError };
     }
   };
 
@@ -549,12 +512,11 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
 
     if (savedToSupabase && savedRecord) {
-      setResources(prev => prev.map(r => r.id === id ? { ...r, ...savedRecord, status: 'under_review' } : r));
-      storageService.updateResource(id, { status: 'under_review' });
+      setResources(prev => prev.map(r => (r.id === id ? savedRecord : r)));
       showToast('بدأت عملية المراجعة الأكاديمية للمورد وتم حفظ الحالة في قاعدة البيانات', 'info');
     } else {
       if (previous) {
-        setResources(prev => prev.map(r => r.id === id ? previous : r));
+        setResources(prev => prev.map(r => (r.id === id ? previous : r)));
       }
       showToast(`تعذر بدء المراجعة في Supabase: ${error || 'فشل التحديث'}`, 'error');
     }
@@ -573,11 +535,50 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
 
     if (savedToSupabase && savedRecord) {
-      const updated = storageService.reviewResource(id, user.id, user.displayName, status, comment);
-      const finalItem = updated ? { ...updated, ...savedRecord, status } : { ...savedRecord, status };
-      setResources(prev => prev.map(r => r.id === id ? finalItem : r));
+      const reviewNote = {
+        id: 'rev-' + Date.now(),
+        resourceId: id,
+        reviewerId: user.id,
+        reviewerName: user.displayName,
+        status,
+        comment,
+        createdAt: new Date().toISOString()
+      };
+      const finalItem: ResourceItem = {
+        ...savedRecord,
+        reviewNotes: [reviewNote, ...(previous?.reviewNotes || [])]
+      };
+      setResources(prev => prev.map(r => (r.id === id ? finalItem : r)));
       if (activeResource && activeResource.id === id) {
         setActiveResource(finalItem);
+      }
+
+      if (savedRecord.authorId) {
+        const notifTitle =
+          status === 'approved'
+            ? 'تم اعتماد المورد بنجاح!'
+            : status === 'needs_revision'
+            ? 'ملاحظات المراجعة: يحتاج إلى تعديل'
+            : status === 'rejected'
+            ? 'اعتذار عن قبول المورد'
+            : 'تحديث حالة المورد';
+        const notifType =
+          status === 'approved'
+            ? ('success' as const)
+            : status === 'needs_revision'
+            ? ('warning' as const)
+            : status === 'rejected'
+            ? ('error' as const)
+            : ('info' as const);
+        supabaseNotificationService
+          .addNotification({
+            userId: savedRecord.authorId,
+            title: notifTitle,
+            message: comment ? `قرار المراجع: ${comment}` : `تم تغيير حالة مورد "${savedRecord.title}".`,
+            resourceId: id,
+            type: notifType
+          })
+          .catch(console.warn);
       }
       refreshNotifications();
 
@@ -592,7 +593,7 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     } else {
       if (previous) {
-        setResources(prev => prev.map(r => r.id === id ? previous : r));
+        setResources(prev => prev.map(r => (r.id === id ? previous : r)));
       }
       const actionableError = error || 'تعذر تحديث حالة المورد في قاعدة البيانات.';
       showToast(`فشل مراجعة المورد في Supabase: ${actionableError}`, 'error');
@@ -630,19 +631,15 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.publishResource(id);
 
     if (savedToSupabase && savedRecord) {
-      setResources(prev => prev.map(r => r.id === id ? { ...r, ...savedRecord, status: 'published', publishedAt: savedRecord.publishedAt || new Date().toISOString() } : r));
+      setResources(prev => prev.map(r => (r.id === id ? savedRecord : r)));
       if (activeResource && activeResource.id === id) {
-        setActiveResource({ ...activeResource, ...savedRecord, status: 'published', publishedAt: savedRecord.publishedAt || new Date().toISOString() });
+        setActiveResource(savedRecord);
       }
-      storageService.updateResource(id, {
-        status: 'published',
-        publishedAt: savedRecord.publishedAt || new Date().toISOString()
-      });
       refreshNotifications();
       showToast('تم نشر المورد بنجاح وتحديث حالته في قاعدة بيانات Supabase', 'success');
     } else {
       if (previous) {
-        setResources(prev => prev.map(r => r.id === id ? previous : r));
+        setResources(prev => prev.map(r => (r.id === id ? previous : r)));
       }
       const actionableError = error || 'تعذر نشر المورد في قاعدة البيانات (matched 0 rows).';
       showToast(`فشل نشر المورد في Supabase: ${actionableError}`, 'error');
@@ -655,18 +652,14 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.unpublishResource(id);
 
     if (savedToSupabase && savedRecord) {
-      setResources(prev => prev.map(r => r.id === id ? { ...r, ...savedRecord, status: 'approved', publishedAt: undefined } : r));
+      setResources(prev => prev.map(r => (r.id === id ? savedRecord : r)));
       if (activeResource && activeResource.id === id) {
-        setActiveResource({ ...activeResource, ...savedRecord, status: 'approved', publishedAt: undefined });
+        setActiveResource(savedRecord);
       }
-      storageService.updateResource(id, {
-        status: 'approved',
-        publishedAt: undefined
-      });
       showToast('تم إلغاء نشر المورد وإعادته إلى قائمة المعتمدة في Supabase', 'info');
     } else {
       if (previous) {
-        setResources(prev => prev.map(r => r.id === id ? previous : r));
+        setResources(prev => prev.map(r => (r.id === id ? previous : r)));
       }
       const actionableError = error || 'تعذر إلغاء نشر المورد في قاعدة البيانات.';
       showToast(`فشل إلغاء نشر المورد في Supabase: ${actionableError}`, 'error');
@@ -674,50 +667,34 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const archiveResource = (id: string) => {
-    const actorId = user?.id || 'admin';
-    const actorName = user?.displayName || 'المدير';
-    const updated = storageService.archiveResource(id, actorId, actorName);
-    refreshResources();
-    refreshAuditLogs();
-    if (activeResource && activeResource.id === id && updated) {
-      setActiveResource(updated);
-    }
-    showToast('تمت أرشفة المورد بنجاح', 'info');
+    void updateResource(id, { status: 'archived' });
   };
 
   const duplicateResource = (id: string): ResourceItem | null => {
-    const actorId = user?.id || 'admin';
-    const actorName = user?.displayName || 'مدير النظام';
-    const duplicated = storageService.duplicateResource(id, actorId, actorName);
-    if (duplicated) {
-      refreshResources();
-      refreshAuditLogs();
-      showToast(`تم استنساخ المورد بنجاح: "${duplicated.title}"`, 'success');
-    }
-    return duplicated;
+    const source = resources.find(r => r.id === id);
+    if (!source) return null;
+    void createResource({
+      ...source,
+      id: undefined,
+      title: `نسخة من ${source.title}`,
+      status: 'draft',
+      publishedAt: undefined
+    });
+    return null;
   };
 
   const restoreResource = (id: string) => {
-    const actorId = user?.id || 'admin';
-    const actorName = user?.displayName || 'مدير النظام';
-    const restored = storageService.restoreResource(id, actorId, actorName);
-    if (restored) {
-      refreshResources();
-      refreshAuditLogs();
-      showToast('تم استرجاع المورد إلى قائمة المسودات بنجاح', 'success');
-    }
+    void updateResource(id, { status: 'draft' });
   };
 
   const deleteResource = (id: string) => {
     const previousResource = resources.find(r => r.id === id);
-    storageService.deleteResource(id);
     setResources(prev => prev.filter(r => r.id !== id));
-    refreshAuditLogs();
     if (activeResource && activeResource.id === id) {
       setActiveResource(null);
     }
 
-    // Direct deletion from Supabase resources table (Requirement #1 & #5)
+    // Direct deletion from Supabase resources table
     supabaseResourceService.deleteResource(id).then(({ deletedFromSupabase, error }) => {
       if (deletedFromSupabase) {
         showToast('تم حذف المورد من قاعدة بيانات Supabase بنجاح', 'info');
@@ -732,59 +709,72 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const uploadNewVersion = (resourceId: string, versionNumber: string, changeNotes: string, fileUrl?: string) => {
+    const target = resources.find(r => r.id === resourceId);
+    if (!target) return;
     const authorName = user?.displayName || 'المشرف';
-    const updated = storageService.addVersion(resourceId, versionNumber, changeNotes, authorName, fileUrl);
-    refreshResources();
-    refreshAuditLogs();
-    if (activeResource && activeResource.id === resourceId && updated) {
+    const nextVersion = {
+      versionNumber,
+      fileUrl: fileUrl || target.fileUrl,
+      changeNotes,
+      createdAt: new Date().toISOString(),
+      createdBy: authorName
+    };
+    const updated: ResourceItem = {
+      ...target,
+      version: versionNumber,
+      versions: [nextVersion, ...(target.versions || [])]
+    };
+    setResources(prev => prev.map(r => (r.id === resourceId ? updated : r)));
+    if (activeResource && activeResource.id === resourceId) {
       setActiveResource(updated);
     }
-    showToast(`تم توثيق ورفع الإصدار الجديد (${versionNumber}) بنجاح`, 'success');
+    showToast(`تم توثيق الإصدار (${versionNumber})`, 'success');
   };
 
   const bulkImportResources = (items: Array<Omit<ResourceItem, 'id' | 'createdAt' | 'updatedAt' | 'ratingAverage' | 'ratingCount' | 'usageCount' | 'downloadCount'>>): number => {
     let count = 0;
-    const actorId = user?.id || 'admin';
-    const actorName = user?.displayName || 'المشرف';
-
     for (const item of items) {
-      const created = storageService.createResource(item);
+      void createResource(item);
       count++;
     }
-
-    storageService.addAuditLog({
-      actorId,
-      userId: actorId,
-      actorName,
-      action: 'bulk_import',
-      resourceId: 'batch-import',
-      resourceTitle: `استيراد دفعة من ${count} مورد`,
-      details: `تم استيراد ${count} مورد تعليمي بنجاح إلى النظام`
-    });
-
-    refreshResources();
-    refreshAuditLogs();
-    refreshNotifications();
-    showToast(`تم بنجاح استيراد وإدراج ${count} مورد تعليمي في المنصة`, 'success');
     return count;
   };
 
   const findPotentialDuplicates = (title: string, fileName?: string, fileSize?: string): ResourceItem[] => {
-    return storageService.findPotentialDuplicates(title, fileName, fileSize);
+    const normalizedTitle = title.trim().toLowerCase();
+    if (!normalizedTitle) return [];
+    return resources.filter((r) => {
+      const titleMatch = r.title.trim().toLowerCase() === normalizedTitle || r.title.toLowerCase().includes(normalizedTitle);
+      const fileMatch = Boolean(fileName && fileSize && r.fileName === fileName && r.fileSize === fileSize);
+      return titleMatch || fileMatch;
+    });
   };
 
   const exportResourcesData = (format: 'json' | 'csv'): string => {
-    storageService.addAuditLog({
-      actorId: user?.id || 'admin',
-      userId: user?.id || 'admin',
-      actorName: user?.displayName || 'المشرف',
-      action: 'publish',
-      resourceId: 'export-all',
-      resourceTitle: 'تصدير بيانات الموارد',
-      details: `تصدير بيانات الموارد بصيغة ${format.toUpperCase()}`
-    });
-    refreshAuditLogs();
-    return storageService.exportResourcesData(format);
+    if (format === 'json') {
+      return JSON.stringify(resources, null, 2);
+    }
+    const headers = ['id', 'title', 'type', 'subjectName', 'gradeName', 'unit', 'topic', 'status', 'authorName', 'url'];
+    const csvRows = [
+      headers.join(','),
+      ...resources.map((r) =>
+        [
+          r.id,
+          r.title,
+          r.resourceType || r.type || '',
+          r.subjectName,
+          r.gradeName,
+          r.unit || '',
+          r.topic || '',
+          r.status,
+          r.authorName || '',
+          r.url || ''
+        ]
+          .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+          .join(',')
+      )
+    ];
+    return csvRows.join('\n');
   };
 
   const addAuditLog = (item: Omit<AuditLogItem, 'id' | 'timestamp'>) => {
@@ -963,13 +953,29 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const downloadResource = async (resource: ResourceItem) => {
-    storageService.incrementUsage(resource.id, 'download');
-    refreshResources();
+    setResources(prev =>
+      prev.map(r =>
+        r.id === resource.id
+          ? { ...r, usageCount: (r.usageCount || 0) + 1, downloadCount: (r.downloadCount || 0) + 1 }
+          : r
+      )
+    );
 
     const isPdf = isPdfResource(resource);
     const isPptx = isPptxResource(resource);
+    const isVideo = isVideoResource(resource);
+
+    if (isVideo) {
+      const resolvedVideo = resolveVideoSource(resource, resource.videoSource);
+      if (!resolvedVideo.valid || !resolvedVideo.isDownloadable || !resolvedVideo.originalUrl) {
+        showToast('هذا الفيديو مرتبط بمنصة عرض خارجية ولا يدعم التنزيل المباشر كملف. يمكنك مشاهدته عبر المشغل أو فتح مصدره.', 'info');
+        return;
+      }
+    }
 
     const storageOrHttpUrl = (isPdf || isPptx)
+      ? (resource.download_url || resource.url || resource.fileUrl || resource.file_url)
+      : isVideo
       ? (resource.download_url || resource.url || resource.fileUrl || resource.file_url)
       : ((resource.download_url && resource.download_url.startsWith('http'))
           ? resource.download_url
@@ -1016,6 +1022,11 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         targetFileName = (resource.title?.toLowerCase().endsWith('.pptx') || resource.title?.toLowerCase().endsWith('.ppt'))
           ? resource.title
           : `${(resource.title || 'presentation').replace(/\s+/g, '_')}${ext}`;
+      }
+    } else if (isVideo) {
+      const ext = storageOrHttpUrl?.toLowerCase().includes('.webm') || targetFileName?.toLowerCase().endsWith('.webm') ? '.webm' : '.mp4';
+      if (!targetFileName || !/\.(mp4|webm|ogv|m4v)$/i.test(targetFileName) || /^_+(\.(mp4|webm))?$/i.test(targetFileName)) {
+        targetFileName = `${(resource.title || 'educational_video').replace(/\s+/g, '_')}${ext}`;
       }
     } else if (!targetFileName) {
       targetFileName = `${(resource.title || 'resource').replace(/\s+/g, '_')}.html`;

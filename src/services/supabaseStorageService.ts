@@ -1,4 +1,4 @@
-import { supabase } from './supabase';
+import { supabase, supabaseUrl, supabaseAnonKey } from './supabase';
 import { isValidUuid } from './supabaseResourceService';
 
 export const STORAGE_BUCKET = 'educational-resources';
@@ -8,6 +8,11 @@ export interface StorageUploadResult {
   publicUrl?: string;
   storagePath?: string;
   error?: string;
+}
+
+export interface StorageUploadOptions {
+  onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
 }
 
 export const MAX_STORAGE_FILE_SIZE = 52428800; // 50 MB
@@ -45,10 +50,119 @@ export function isStorageUrl(url?: string | null): boolean {
          url.includes('/' + STORAGE_BUCKET + '/');
 }
 
+function uploadViaXhrWithProgress(
+  storagePath: string,
+  body: Blob | File,
+  accessToken: string,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<{ path: string; error?: string }> {
+  return new Promise((resolve) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      resolve({ path: storagePath, error: 'انقطع الاتصال بالإنترنت. يرجى التحقق من الشبكة والمحاولة مرة أخرى.' });
+      return;
+    }
+
+    const encodedPath = storagePath
+      .replace(/^\/+|\/+$/g, '')
+      .split('/')
+      .filter(Boolean)
+      .map(encodeURIComponent)
+      .join('/');
+
+    const endpoint = `${supabaseUrl}/storage/v1/object/${STORAGE_BUCKET}/${encodedPath}`;
+    const formData = new FormData();
+    formData.append('cacheControl', '3600');
+    formData.append('', body);
+
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const finish = (res: { path: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      if (signal) {
+        signal.removeEventListener('abort', onAbortSignal);
+      }
+      resolve(res);
+    };
+
+    const onAbortSignal = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // Ignore
+      }
+      finish({ path: storagePath, error: 'تم إلغاء عملية الرفع.' });
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        finish({ path: storagePath, error: 'تم إلغاء عملية الرفع.' });
+        return;
+      }
+      signal.addEventListener('abort', onAbortSignal);
+    }
+
+    xhr.open('POST', endpoint, true);
+    xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    xhr.setRequestHeader('apikey', supabaseAnonKey);
+    xhr.setRequestHeader('x-upsert', 'true');
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0) {
+        const pct = Math.min(99, Math.max(1, Math.round((evt.loaded / evt.total) * 100)));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100);
+        finish({ path: storagePath });
+        return;
+      }
+
+      let serverMsg = `فشل رفع الملف إلى التخزين السحابي (رمز الحالة ${xhr.status}).`;
+      try {
+        const parsed = JSON.parse(xhr.responseText);
+        if (parsed && typeof parsed.message === 'string') {
+          serverMsg = parsed.message;
+        } else if (parsed && typeof parsed.error === 'string') {
+          serverMsg = parsed.error;
+        }
+      } catch {
+        // Keep status message
+      }
+      finish({ path: storagePath, error: serverMsg });
+    };
+
+    xhr.onerror = () => {
+      finish({
+        path: storagePath,
+        error: 'تعذر الاتصال بخادم التخزين السحابي أثناء الرفع. تحقق من اتصال الإنترنت وأعد المحاولة.'
+      });
+    };
+
+    xhr.ontimeout = () => {
+      finish({
+        path: storagePath,
+        error: 'انتهت مهلة رفع الملف. يرجى التأكد من استقرار الشبكة وإعادة المحاولة.'
+      });
+    };
+
+    xhr.onabort = () => {
+      finish({ path: storagePath, error: 'تم إيقاف عملية الرفع قبل اكتمالها.' });
+    };
+
+    xhr.send(formData);
+  });
+}
+
 /**
- * Uploads an educational resource file, simulation HTML, or asset to Supabase Storage.
+ * Uploads an educational resource file, simulation HTML, video, or asset to Supabase Storage.
  * Generates an approved path under {userId}/{resourceId}/{cleanFileName}.
- * 
+ *
  * Rules:
  * - Anonymous users: upload rejected.
  * - Authenticated users: upload only inside their own {userId} folder.
@@ -59,12 +173,14 @@ export async function uploadResourceFile(
   fileName: string,
   resourceId: string,
   userId?: string,
-  contentType?: string
+  contentType?: string,
+  options?: StorageUploadOptions
 ): Promise<StorageUploadResult> {
   try {
     // 1. Verify active authentication session from Supabase
     const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
     let sessionUser = sessionData?.session?.user;
+    const accessToken = sessionData?.session?.access_token;
     if (!sessionUser && !sessionErr) {
       const { data: userData } = await supabase.auth.getUser();
       sessionUser = userData?.user || undefined;
@@ -135,6 +251,13 @@ export async function uploadResourceFile(
       }
     }
 
+    if (body.size <= 0) {
+      return {
+        success: false,
+        error: 'الملف المختار فارغ ولا يمكن رفعه.'
+      };
+    }
+
     if (body.size > MAX_STORAGE_FILE_SIZE) {
       return {
         success: false,
@@ -142,7 +265,32 @@ export async function uploadResourceFile(
       };
     }
 
-    // 6. Perform upload to Supabase Storage bucket
+    // 6. Perform upload with real XHR progress if requested and supported
+    if (options?.onProgress && accessToken && typeof XMLHttpRequest !== 'undefined') {
+      const xhrRes = await uploadViaXhrWithProgress(
+        storagePath,
+        body,
+        accessToken,
+        options.onProgress,
+        options.signal
+      );
+
+      if (xhrRes.error) {
+        return {
+          success: false,
+          error: xhrRes.error
+        };
+      }
+
+      const publicUrl = getStoragePublicUrl(xhrRes.path);
+      return {
+        success: true,
+        publicUrl,
+        storagePath: xhrRes.path
+      };
+    }
+
+    // Standard SDK upload path
     const { data, error } = await supabase.storage
       .from(STORAGE_BUCKET)
       .upload(storagePath, body, {

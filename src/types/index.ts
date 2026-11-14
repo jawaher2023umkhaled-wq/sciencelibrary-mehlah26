@@ -1,3 +1,6 @@
+import { VideoSourceType, isDirectVideoFileUrl, parseYouTubeVideoId, parseExternalVideoProvider } from '../utils/videoUtils';
+
+export type { VideoSourceType };
 export type UserRole = 'user' | 'reviewer' | 'admin' | 'administrator';
 
 export const isAdminRole = (role?: UserRole | null): boolean => {
@@ -133,9 +136,81 @@ export const isPptxResource = (
 };
 
 /**
+ * Determines whether a resource is an educational video (uploaded MP4/WebM,
+ * direct video URL, YouTube, or supported external educational video link).
+ */
+export const isVideoResource = (
+  resource?: {
+    type?: string;
+    resourceType?: string;
+    resourceTypeId?: string;
+    file_type?: string;
+    fileType?: string;
+    file_name?: string;
+    fileName?: string;
+    title?: string;
+    url?: string;
+    download_url?: string;
+    fileUrl?: string;
+    file_url?: string;
+    file_path?: string;
+    previewType?: string;
+    videoSource?: string;
+  } | null
+): boolean => {
+  if (!resource || typeof resource !== 'object') return false;
+  if (isPdfResource(resource) || isPptxResource(resource)) return false;
+
+  const urlStr = String(
+    resource.url ||
+    resource.fileUrl ||
+    resource.file_url ||
+    resource.download_url ||
+    resource.file_path ||
+    ''
+  ).trim();
+
+  const nameStr = String(resource.fileName || resource.file_name || '').toLowerCase();
+  const fileTypeStr = String(resource.fileType || resource.file_type || '').toLowerCase();
+  const resTypeStr = String(resource.resourceType || resource.type || resource.resourceTypeId || '').toLowerCase();
+  const previewTypeStr = String(resource.previewType || '').toLowerCase();
+
+  if (
+    previewTypeStr === 'video' ||
+    Boolean(resource.videoSource) ||
+    resTypeStr.includes('فيديو') ||
+    resTypeStr.includes('video') ||
+    fileTypeStr === '.mp4' ||
+    fileTypeStr === 'mp4' ||
+    fileTypeStr === '.webm' ||
+    fileTypeStr === 'webm' ||
+    fileTypeStr === 'video/mp4' ||
+    fileTypeStr === 'video/webm' ||
+    nameStr.endsWith('.mp4') ||
+    nameStr.endsWith('.webm') ||
+    nameStr.endsWith('.ogv') ||
+    nameStr.endsWith('.m4v')
+  ) {
+    return true;
+  }
+
+  if (urlStr) {
+    if (
+      isDirectVideoFileUrl(urlStr) ||
+      Boolean(parseYouTubeVideoId(urlStr)) ||
+      parseExternalVideoProvider(urlStr).supported
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+/**
  * Determines whether a resource is an interactive HTML simulation,
  * experiment, or web package requiring sandbox iframe execution.
- * PDF documents and PowerPoint presentations are strictly non-interactive documents.
+ * PDF documents, PowerPoint presentations, and videos are strictly non-HTML-sandbox resources.
  */
 export const isResourceInteractive = (
   resource?: (ResourceItem & {
@@ -149,8 +224,8 @@ export const isResourceInteractive = (
 ): boolean => {
   if (!resource) return false;
 
-  // Strict rule: Any resource whose actual file is a PDF or PPTX is a document/presentation, NEVER an interactive simulation
-  if (isPdfResource(resource) || isPptxResource(resource)) {
+  // Strict rule: Any resource whose actual file is a PDF, PPTX, or Video NEVER enters the HTML simulation sandbox
+  if (isPdfResource(resource) || isPptxResource(resource) || isVideoResource(resource)) {
     return false;
   }
 
@@ -369,6 +444,8 @@ export interface ResourceItem {
   allowDownload?: boolean; // إتاحة التحميل (افتراضياً true)
   allowPreview?: boolean; // إتاحة المعاينة (افتراضياً true)
   usageRights?: string; // حقوق الاستخدام والملكية
+  videoSource?: VideoSourceType; // مصدر الفيديو التعليمي
+  videoDuration?: string; // مدة الفيديو الاختيارية
   supportingFiles?: SupportingFile[]; // الملفات المساندة
   isDemo?: boolean; // علامة المورد التجريبي الاسترشادي
   versions?: ResourceVersion[];
@@ -464,6 +541,7 @@ export interface LibraryFilterState {
   topic: string;
   topicId?: string;
   category?: string;
+  keyword?: string;
   author: string;
   minRating: number;
   sortBy: 'newest' | 'usage' | 'rating' | 'alphabetical';
