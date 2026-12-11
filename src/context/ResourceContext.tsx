@@ -60,10 +60,10 @@ interface ResourceContextType {
   rateResource: (resourceId: string, score: number) => void;
   createResource: (resourceData: Omit<ResourceItem, 'id' | 'createdAt' | 'updatedAt' | 'ratingAverage' | 'ratingCount' | 'usageCount' | 'downloadCount'> & { id?: string }) => Promise<ResourceItem | null>;
   updateResource: (id: string, updates: Partial<ResourceItem>) => Promise<{ success: boolean; data?: ResourceItem | null; error?: string }>;
-  startReview: (id: string) => void;
-  reviewResource: (id: string, status: ResourceStatus, comment: string) => void;
-  publishResource: (id: string) => void;
-  unpublishResource: (id: string) => void;
+  startReview: (id: string) => Promise<void>;
+  reviewResource: (id: string, status: ResourceStatus, comment: string) => Promise<void>;
+  publishResource: (id: string) => Promise<void>;
+  unpublishResource: (id: string) => Promise<void>;
   archiveResource: (id: string) => void;
   restoreResource: (id: string) => void;
   duplicateResource: (id: string) => ResourceItem | null;
@@ -250,7 +250,6 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   useEffect(() => {
-    reloadLiveResources();
     refreshResourceTypes();
     refreshCurriculum();
     refreshGradesAndSubjects();
@@ -258,14 +257,15 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   useEffect(() => {
+    void reloadLiveResources();
     if (user) {
       setFavorites(storageService.getFavorites(user.id));
-      refreshNotifications();
+      void refreshNotifications();
     } else {
       setFavorites([]);
       setNotifications([]);
     }
-  }, [user]);
+  }, [user?.id]);
 
   const showToast = (message: string, type: 'success' | 'info' | 'warning' | 'error' = 'success') => {
     const id = 'toast-' + Date.now() + '-' + Math.random().toString(36).substring(2, 5);
@@ -360,25 +360,28 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const createResource = async (resourceData: Omit<ResourceItem, 'id' | 'createdAt' | 'updatedAt' | 'ratingAverage' | 'ratingCount' | 'usageCount' | 'downloadCount'> & { id?: string }): Promise<ResourceItem | null> => {
-    // 1. Verify authenticated Supabase session to get actual auth.uid() UUID
-    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-    const sessionUser = sessionData?.session?.user;
-    if (sessionErr || !sessionUser) {
-      showToast('يجب تسجيل الدخول أولاً بحساب معتمد في Supabase لإدراج مورد.', 'warning');
+    // 1. Verify authenticated Supabase user authoritatively to get actual auth.uid() UUID
+    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    const authUser = userData?.user;
+    if (userErr || !authUser) {
+      const msg = 'يجب تسجيل الدخول أولاً بحساب معتمد في Supabase لإدراج مورد.';
+      lastCreateErrorHolder = msg;
+      showToast(msg, 'warning');
       return null;
     }
 
-    const sessionEmail = (sessionUser.email || '').trim().toLowerCase();
+    const sessionEmail = (authUser.email || '').trim().toLowerCase();
     const isAdmin = sessionEmail === 'sciencelibrary8@gmail.com';
-    const authUserId = sessionUser.id; // True UUID from Supabase Auth
+    const authUserId = authUser.id; // True UUID from Supabase Auth
 
     const newId = resourceData.id && isValidUuid(resourceData.id) ? resourceData.id : generateUuid();
     const now = new Date().toISOString();
 
-    // Rule: regular user => status = 'pending', published_at = null, user_id = auth.uid()
+    // Rule: regular user can only create 'draft' or 'pending', published_at = null, user_id = auth.uid()
+    const normalizedReqStatus = resourceData.status === 'submitted' ? 'pending' : resourceData.status;
     const effectiveStatus: ResourceStatus = isAdmin
-      ? (resourceData.status || 'published')
-      : 'pending';
+      ? (normalizedReqStatus || 'published')
+      : (normalizedReqStatus === 'draft' ? 'draft' : 'pending');
 
     const effectivePublishedAt = (isAdmin && effectiveStatus === 'published')
       ? (resourceData.publishedAt || now)
@@ -392,7 +395,7 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       status: effectiveStatus,
       user_id: authUserId,
       authorId: authUserId,
-      authorName: resourceData.authorName || sessionUser.user_metadata?.displayName || user?.displayName || (isAdmin ? 'مدير مكتبة العلوم الرقمية' : sessionEmail.split('@')[0]),
+      authorName: resourceData.authorName || authUser.user_metadata?.displayName || user?.displayName || (isAdmin ? 'مدير مكتبة العلوم الرقمية' : sessionEmail.split('@')[0]),
       author: resourceData.author || resourceData.authorName || user?.displayName,
       thumbnailUrl: effectiveThumb,
       thumbnail_url: effectiveThumb,
@@ -418,7 +421,7 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     // Direct persistence to Supabase resources table (Authoritative Save)
     const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.createResource(preparedResource);
 
-    if (savedToSupabase && savedRecord) {
+    if (savedToSupabase && savedRecord && isValidUuid(savedRecord.id)) {
       lastCreateErrorHolder = null;
       // ONLY update UI React state AFTER confirmed database response
       setResources(prev => [savedRecord, ...prev.filter(r => r.id !== savedRecord.id)]);
@@ -467,9 +470,10 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const updateResource = async (id: string, updates: Partial<ResourceItem>): Promise<{ success: boolean; data?: ResourceItem | null; error?: string }> => {
-    const previousResource = resources.find(r => r.id === id);
-    if (!previousResource) {
-      return { success: false, error: 'لم يتم العثور على المورد المطلوب تعديله.' };
+    if (!isValidUuid(id)) {
+      const msg = `معرف المورد ليس بصيغة UUID صالحة: ${id}`;
+      showToast(`فشل تحديث المورد في Supabase: ${msg}`, 'error');
+      return { success: false, error: msg };
     }
 
     const effectiveThumb = updates.thumbnailUrl || (updates as any).thumbnail_url || (updates as any).image_url;
@@ -488,14 +492,23 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // Direct persistence to Supabase public.resources table (all resource metadata columns)
     const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.updateResource(id, normalizedUpdates);
-    if (savedToSupabase && savedRecord) {
+    if (savedToSupabase && savedRecord && isValidUuid(savedRecord.id)) {
       setIsSupabaseLive(true);
-      setResources(prev => prev.map(r => (r.id === id ? savedRecord : r)));
+      setResources(prev => {
+        const exists = prev.some(r => r.id === id);
+        return exists ? prev.map(r => (r.id === id ? savedRecord : r)) : [savedRecord, ...prev];
+      });
       if (activeResource && activeResource.id === id) {
         setActiveResource(savedRecord);
       }
       refreshNotifications();
-      showToast('تم تحديث بيانات المورد في Supabase بنجاح', 'success');
+      const successMsg =
+        savedRecord.status === 'pending'
+          ? 'تم حفظ المورد وإرساله للمراجعة في قاعدة بيانات Supabase بنجاح'
+          : savedRecord.status === 'draft'
+          ? 'تم حفظ المسودة في قاعدة بيانات Supabase بنجاح'
+          : 'تم تحديث بيانات المورد في Supabase بنجاح';
+      showToast(successMsg, 'success');
       return { success: true, data: savedRecord };
     } else {
       console.error('Supabase update persistence failure:', error);
@@ -506,13 +519,22 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const startReview = async (id: string) => {
+    const { data: authData, error: authErr } = await supabase.auth.getUser();
+    if (authErr || !authData?.user) {
+      showToast('يرجى تسجيل الدخول بحساب موثق أولاً لبدء المراجعة', 'warning');
+      return;
+    }
+
     const previous = resources.find(r => r.id === id);
     const { data: savedRecord, savedToSupabase, error } = await supabaseResourceService.updateResource(id, {
       status: 'under_review'
     });
 
-    if (savedToSupabase && savedRecord) {
-      setResources(prev => prev.map(r => (r.id === id ? savedRecord : r)));
+    if (savedToSupabase && savedRecord && isValidUuid(savedRecord.id)) {
+      setResources(prev => {
+        const exists = prev.some(r => r.id === id);
+        return exists ? prev.map(r => (r.id === id ? savedRecord : r)) : [savedRecord, ...prev];
+      });
       showToast('بدأت عملية المراجعة الأكاديمية للمورد وتم حفظ الحالة في قاعدة البيانات', 'info');
     } else {
       if (previous) {
@@ -523,8 +545,9 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const reviewResource = async (id: string, status: ResourceStatus, comment: string) => {
-    if (!user) {
-      showToast('يرجى تسجيل الدخول أولاً لإجراء المراجعة والتحكيم', 'warning');
+    const { data: authData, error: authErr } = await supabase.auth.getUser();
+    if (!user || authErr || !authData?.user) {
+      showToast('يرجى تسجيل الدخول بحساب موثق أولاً لإجراء المراجعة والتحكيم', 'warning');
       return;
     }
     const previous = resources.find(r => r.id === id);
@@ -534,11 +557,11 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       status
     });
 
-    if (savedToSupabase && savedRecord) {
+    if (savedToSupabase && savedRecord && isValidUuid(savedRecord.id)) {
       const reviewNote = {
         id: 'rev-' + Date.now(),
         resourceId: id,
-        reviewerId: user.id,
+        reviewerId: authData.user.id,
         reviewerName: user.displayName,
         status,
         comment,
@@ -548,7 +571,10 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...savedRecord,
         reviewNotes: [reviewNote, ...(previous?.reviewNotes || [])]
       };
-      setResources(prev => prev.map(r => (r.id === id ? finalItem : r)));
+      setResources(prev => {
+        const exists = prev.some(r => r.id === id);
+        return exists ? prev.map(r => (r.id === id ? finalItem : r)) : [finalItem, ...prev];
+      });
       if (activeResource && activeResource.id === id) {
         setActiveResource(finalItem);
       }
@@ -605,13 +631,13 @@ export const ResourceProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // 1. Verify active Supabase authentication session first
     try {
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      if (sessionErr) {
-        showToast(`خطأ في التحقق من جلسة المصادقة: ${sessionErr.message}`, 'error');
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      if (userErr) {
+        showToast(`خطأ في التحقق من جلسة المصادقة: ${userErr.message}`, 'error');
         return;
       }
 
-      const activeEmail = sessionData?.session?.user?.email?.trim().toLowerCase();
+      const activeEmail = userData?.user?.email?.trim().toLowerCase();
       if (!activeEmail) {
         showToast('يرجى تسجيل الدخول الفعلي بحساب المديرة أولاً للمتابعة ونشر المورد.', 'warning');
         return;

@@ -2770,47 +2770,39 @@ CREATE POLICY "Authenticated users can delete resources" ON public.resources FOR
                     }
 
                     // Step 2: Submit for review
-                    setTimeout(() => {
-                      updateResource(testRes.id, { status: 'pending', user_id: user?.id });
-                      showToast('الخطوة 2: تم إرسال المورد للمراجعة (حالة: قيد المراجعة)', 'info');
-                    }, 500);
+                    const step2 = await updateResource(testRes.id, { status: 'pending', user_id: user?.id });
+                    if (!step2.success) {
+                      showToast('توقف الاختبار عند الخطوة 2: تعذر إرسال المورد للمراجعة في Supabase', 'error');
+                      return;
+                    }
+                    showToast('الخطوة 2: تم إرسال المورد للمراجعة في Supabase (حالة: قيد المراجعة)', 'info');
 
                     // Step 3: Reviewer review & return for revision with comment
-                    setTimeout(() => {
-                      reviewResource(testRes.id, 'needs_revision', 'يرجى تعديل وصف المورد وإعادة إرساله للمراجعة.');
-                      showToast('الخطوة 3: قام المراجع بطلب تعديل مع ملاحظة', 'warning');
-                    }, 1000);
+                    await reviewResource(testRes.id, 'needs_revision', 'يرجى تعديل وصف المورد وإعادة إرساله للمراجعة.');
 
                     // Step 4: User updates and resubmits
-                    setTimeout(() => {
-                      updateResource(testRes.id, {
-                        status: 'pending',
-                        user_id: user?.id,
-                        description: 'مورد تجريبي معدّل ومطابق للمعايير للتحقق من دورة إدراج ومراجعة ونشر الموارد.'
-                      });
-                      showToast('الخطوة 4: تم تعديل المورد وإعادة إرساله (حالة: قيد المراجعة)', 'info');
-                    }, 1500);
+                    const step4 = await updateResource(testRes.id, {
+                      status: 'pending',
+                      user_id: user?.id,
+                      description: 'مورد تجريبي معدّل ومطابق للمعايير للتحقق من دورة إدراج ومراجعة ونشر الموارد.'
+                    });
+                    if (!step4.success) {
+                      showToast('توقف الاختبار عند الخطوة 4: تعذر إعادة إرسال المورد', 'error');
+                      return;
+                    }
 
                     // Step 5: Reviewer approves
-                    setTimeout(() => {
-                      reviewResource(testRes.id, 'approved', 'تم اعتماد المورد بعد استيفاء التعديلات الأكاديمية.');
-                      showToast('الخطوة 5: تم اعتماد المورد من قبل المراجع', 'success');
-                    }, 2000);
+                    await reviewResource(testRes.id, 'approved', 'تم اعتماد المورد بعد استيفاء التعديلات الأكاديمية.');
 
                     // Step 6: Admin publishes
-                    setTimeout(() => {
-                      publishResource(testRes.id);
-                      showToast('الخطوة 6: قام المدير بنشر المورد في المكتبة الرقمية بنجاح!', 'success');
-                    }, 2500);
+                    await publishResource(testRes.id);
 
                     // Step 7: Interactions test
-                    setTimeout(() => {
-                      if (user) {
-                        toggleFavorite(testRes.id);
-                        rateResource(testRes.id, 5);
-                      }
-                      showToast('الخطوة 7: تم فحص الإضافة للمفضلة والتقييم 5 نجوم', 'success');
-                    }, 3000);
+                    if (user) {
+                      toggleFavorite(testRes.id);
+                      rateResource(testRes.id, 5);
+                    }
+                    showToast('الخطوة 7: تم فحص الإضافة للمفضلة والتقييم 5 نجوم بعد الحفظ الفعلي', 'success');
                   }}
                   className="px-5 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2 cursor-pointer"
                 >

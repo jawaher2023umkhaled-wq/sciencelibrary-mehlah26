@@ -76,8 +76,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     return true;
   });
 
-  const handleSubmitDraft = (res: ResourceItem) => {
-    updateResource(res.id, { status: 'pending' });
+  const handleSubmitDraft = async (res: ResourceItem) => {
+    await updateResource(res.id, { status: 'pending' });
   };
 
   if (!user) {

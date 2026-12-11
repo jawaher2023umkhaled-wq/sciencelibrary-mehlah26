@@ -6,6 +6,7 @@ import { GRADES, SUBJECTS, RESOURCE_TYPES } from '../data/initialData';
 import { ResourceItem, SupportingFile, PreviewType, ResourceStatus, isPdfResource, isPptxResource, isVideoResource, VideoSourceType } from '../types';
 import { uploadResourceFile, deleteResourceFile } from '../services/supabaseStorageService';
 import { generateUuid, isValidUuid } from '../services/supabaseResourceService';
+import { supabase } from '../services/supabase';
 import { ErrorBoundary } from './ErrorBoundary';
 import { VideoPlayer } from './VideoPlayer';
 import {
@@ -58,6 +59,7 @@ interface InsertResourceModalProps {
   isOpen: boolean;
   onClose: () => void;
   resourceToEdit?: ResourceItem | null;
+  initialPrefill?: Partial<ResourceItem> | null;
 }
 
 // Maximum allowed ZIP package size: 50MB
@@ -107,7 +109,8 @@ const normalizeSubjectId = (subjectId?: string | null, subjectName?: string | nu
 export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
   isOpen,
   onClose,
-  resourceToEdit
+  resourceToEdit,
+  initialPrefill
 }) => {
   const { user } = useAuth();
   const {
@@ -265,24 +268,27 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
   const [usageContext, setUsageContext] = useState('استخدام مخبري وتطبيقي');
   const [executionTime, setExecutionTime] = useState('45 دقيقة (حصة دراسية)');
 
+  const isEditMode = Boolean(resourceToEdit && isValidUuid(resourceToEdit.id));
+
   // Guard refs to prevent unwanted resets during active wizard steps
   const prevIsOpenRef = React.useRef(false);
   const prevResourceIdRef = React.useRef<string | undefined>(undefined);
 
   // Load existing data if editing or initialize once on open
   useEffect(() => {
+    const activeEditId = isEditMode ? resourceToEdit?.id : undefined;
     const isJustOpening = isOpen && !prevIsOpenRef.current;
-    const hasResourceChanged = resourceToEdit?.id !== prevResourceIdRef.current;
+    const hasResourceChanged = activeEditId !== prevResourceIdRef.current;
 
     prevIsOpenRef.current = isOpen;
-    prevResourceIdRef.current = resourceToEdit?.id;
+    prevResourceIdRef.current = activeEditId;
 
     if (!isOpen) return;
 
     // Only reset/populate when the modal transitions from closed to open,
     // or when the targeted resourceToEdit identity explicitly changes.
     if (isJustOpening || hasResourceChanged) {
-      if (resourceToEdit) {
+      if (isEditMode && resourceToEdit) {
         const editingIsVideo = isVideoResource(resourceToEdit);
         const existingUrl = resourceToEdit.url || resourceToEdit.fileUrl || resourceToEdit.download_url || '';
         const resolvedExistingVideo = editingIsVideo
@@ -351,7 +357,8 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         }
         setValidationError('');
       } else {
-        // Reset form to defaults only on initial open
+        const prefill = initialPrefill || (!isEditMode ? resourceToEdit : null);
+        // Reset form to defaults only on initial open (applying any curriculum prefill cleanly)
         setResourceId(generateUuid());
         setUploadedFileUrl(undefined);
         setUploadedStoragePath(undefined);
@@ -366,14 +373,14 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         setShowVideoPreview(false);
         setUploadStatusText('');
         setUploadProgress(0);
-        setTitle('');
+        setTitle(prefill?.title || '');
         setAuthor(user?.displayName || '');
-        setDescription('');
-        setGradeId('grade-10');
-        setSubjectId('chemistry');
-        setCurriculum('سلطنة عمان - كامبريدج');
-        setUnit('');
-        setTopic('');
+        setDescription(prefill?.description || '');
+        setGradeId(prefill ? normalizeGradeId(prefill.gradeId, prefill.gradeName) : 'grade-10');
+        setSubjectId(prefill ? normalizeSubjectId(prefill.subjectId, prefill.subjectName) : 'chemistry');
+        setCurriculum(prefill?.curriculum || 'سلطنة عمان - كامبريدج');
+        setUnit(prefill?.unit || '');
+        setTopic(prefill?.topic || '');
         setResourceType('محاكاة');
         setCategory('تجربة واستقصاء علمي');
         setTags(['علوم', 'تفاعلي']);
@@ -402,7 +409,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
         }
       }
     }
-  }, [isOpen, resourceToEdit?.id]);
+  }, [isOpen, isEditMode, resourceToEdit?.id, initialPrefill]);
 
   if (!isOpen) return null;
 
@@ -1069,7 +1076,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       setCurrentStep(2);
     } else if (currentStep === 2) {
       if (isUploading) {
-        setValidationError('يرجى الانتظار حتى يكتمل رفع الفيديو إلى التخزين السحابي.');
+        setValidationError('يرجى الانتظار حتى يكتمل رفع الملف الحالي إلى التخزين السحابي.');
         return;
       }
       if (isVideoMode) {
@@ -1089,6 +1096,9 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
             return;
           }
         }
+      } else if (selectedFile && !uploadedFileUrl && !htmlContent) {
+        setValidationError('لم يكتمل رفع الملف المختار إلى التخزين السحابي. يرجى إعادة اختيار الملف أو التحقق من تسجيل الدخول.');
+        return;
       }
       setValidationError('');
       setCurrentStep(3);
@@ -1125,8 +1135,10 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       return;
     }
 
-    if (!user?.id || !isValidUuid(user.id)) {
-      setValidationError('يجب تسجيل الدخول الفعلي بحساب مصادق في المنصة لإدراج أو تعديل المورد.');
+    const { data: authData, error: authErr } = await supabase.auth.getUser();
+    const authUser = authData?.user;
+    if (authErr || !authUser?.id || !isValidUuid(authUser.id)) {
+      setValidationError('انتهت جلسة المصادقة أو لم يتم تسجيل الدخول الفعلي في Supabase. يرجى تسجيل الدخول مجدداً.');
       return;
     }
 
@@ -1137,9 +1149,9 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
     const matchedTopic = (safeTopics || []).find(t => t && t.name === (topic || '').trim());
     const matchedType = (effectiveResourceTypes || []).find(t => t && t.name === resourceType);
 
-    const authorName = (author || '').trim() || resourceToEdit?.authorName || (resourceToEdit as any)?.author_name || (resourceToEdit as any)?.author || user.displayName || 'عضو هيئة التدريس';
-    const authorId = (resourceToEdit?.authorId && isValidUuid(resourceToEdit.authorId)) ? resourceToEdit.authorId : user.id;
-    const currentUserId = user.id;
+    const authorName = (author || '').trim() || resourceToEdit?.authorName || (resourceToEdit as any)?.author_name || (resourceToEdit as any)?.author || user?.displayName || (authUser.user_metadata?.displayName as string) || 'عضو هيئة التدريس';
+    const authorId = (isEditMode && resourceToEdit?.authorId && isValidUuid(resourceToEdit.authorId)) ? resourceToEdit.authorId : authUser.id;
+    const currentUserId = authUser.id;
 
     const isVideo = isVideoMode;
     const isPdf = !isVideo && (isPdfResource({
@@ -1161,7 +1173,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
     }) || Boolean(selectedFile && (selectedFile.name.toLowerCase().endsWith('.pptx') || selectedFile.name.toLowerCase().endsWith('.ppt'))));
 
     // Resolve target resource ID for storage paths (reused on retry to prevent duplicate objects)
-    const targetResourceId = resourceToEdit?.id || (isValidUuid(resourceId) ? resourceId : generateUuid());
+    const targetResourceId = (isEditMode && resourceToEdit?.id) ? resourceToEdit.id : (isValidUuid(resourceId) ? resourceId : generateUuid());
 
     if (isUploading) {
       setValidationError('يرجى الانتظار حتى يكتمل رفع الملف الحالي.');
@@ -1336,7 +1348,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
       previewType: safePreviewType
     };
 
-    if (resourceToEdit) {
+    if (isEditMode && resourceToEdit) {
       const isReviewSubmit = finalStatus === 'submitted' || finalStatus === 'pending';
       const resolvedStatus: ResourceStatus = isReviewSubmit
         ? 'pending'
@@ -1354,7 +1366,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
               selectedFile,
               selectedFile.name,
               resourceToEdit.id,
-              user?.id,
+              currentUserId,
               selectedFile.type,
               { onProgress: (pct) => setUploadProgress(pct) }
             );
@@ -1374,7 +1386,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
 
         const updateResult = await updateResource(resourceToEdit.id, {
           ...resourceDataRecord,
-          videoDuration: isVideo ? videoDuration.trim() : '',
+          videoDuration: isVideo ? videoDuration.trim() : undefined,
           url: finalUploadedUrl,
           fileUrl: finalUploadedUrl,
           file_url: finalUploadedUrl,
@@ -1390,7 +1402,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
           updatedAt: new Date().toISOString()
         });
 
-        if (updateResult && updateResult.success) {
+        if (updateResult && updateResult.success && updateResult.data && isValidUuid(updateResult.data.id)) {
           setSelectedCoverFile(null);
           setUploadedCoverUrl(undefined);
           setUploadedCoverSignature(null);
@@ -1474,7 +1486,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
           status: resolvedStatus
         });
 
-        if (saved) {
+        if (saved && isValidUuid(saved.id)) {
           setSelectedCoverFile(null);
           setUploadedCoverUrl(undefined);
           setUploadedCoverSignature(null);
@@ -1515,7 +1527,7 @@ export const InsertResourceModal: React.FC<InsertResourceModalProps> = ({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                {resourceToEdit ? 'تعديل بيانات المورد التعليمي' : 'إدراج مورد تعليمي جديد'}
+                {isEditMode ? 'تعديل بيانات المورد التعليمي' : 'إدراج مورد تعليمي جديد'}
               </h3>
               <p className="text-xs text-slate-500">
                 مكتبة العلوم الرقمية • مدرسة محلاح للبنات (5–12)

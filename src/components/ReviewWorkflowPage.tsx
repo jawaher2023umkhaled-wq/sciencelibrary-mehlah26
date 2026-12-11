@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useResources } from '../context/ResourceContext';
 import { useAuth } from '../context/AuthContext';
+import { supabaseResourceService } from '../services/supabaseResourceService';
 import { ResourceItem, ResourceStatus, isAdminRole, isVideoResource } from '../types';
 import {
   ClipboardCheck,
@@ -10,14 +11,16 @@ import {
   Eye,
   Play,
   MessageSquare,
-  Sparkles,
   Calendar,
   User,
   Send,
   Globe,
   Clock,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  RefreshCw,
+  AlertCircle,
+  Loader2
 } from 'lucide-react';
 
 interface ReviewWorkflowPageProps {
@@ -25,11 +28,13 @@ interface ReviewWorkflowPageProps {
   onLaunch: (res: ResourceItem) => void;
 }
 
+const REVIEW_QUEUE_STATUSES: ResourceStatus[] = ['pending', 'submitted', 'under_review', 'needs_revision', 'approved'];
+
 export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
   onOpenDetails,
   onLaunch
 }) => {
-  const { resources, reviewResource, publishResource, startReview, showToast } = useResources();
+  const { resources, reloadLiveResources, reviewResource, publishResource, startReview, showToast } = useResources();
   const { role } = useAuth();
 
   const [selectedRes, setSelectedRes] = useState<ResourceItem | null>(null);
@@ -37,14 +42,63 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
   const [commentText, setCommentText] = useState('');
   const [filterTab, setFilterTab] = useState<'all' | 'pending' | 'submitted' | 'under_review' | 'needs_revision' | 'approved'>('all');
   const [expandedNotesId, setExpandedNotesId] = useState<string | null>(null);
+  const [liveQueueResources, setLiveQueueResources] = useState<ResourceItem[] | null>(null);
+  const [isLoadingQueue, setIsLoadingQueue] = useState<boolean>(true);
+  const [queueError, setQueueError] = useState<string | null>(null);
+
+  const fetchReviewQueue = useCallback(async () => {
+    setIsLoadingQueue(true);
+    setQueueError(null);
+    try {
+      const [pendingRes] = await Promise.all([
+        supabaseResourceService.fetchPendingResources(),
+        reloadLiveResources()
+      ]);
+      if (pendingRes.isLive) {
+        setLiveQueueResources(pendingRes.data);
+      } else {
+        setQueueError(pendingRes.error || 'تعذر جلب قائمة المراجعة من Supabase.');
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setQueueError(msg);
+    } finally {
+      setIsLoadingQueue(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchReviewQueue();
+  }, [fetchReviewQueue]);
+
+  // Merge context resources with live queue so optimistic/confirmed updates reflect immediately
+  const reviewPool = React.useMemo(() => {
+    const contextQueue = resources.filter(r => REVIEW_QUEUE_STATUSES.includes(r.status));
+    if (!liveQueueResources) return contextQueue;
+    const byId = new Map<string, ResourceItem>();
+    for (const item of liveQueueResources) {
+      byId.set(item.id, item);
+    }
+    for (const item of resources) {
+      if (REVIEW_QUEUE_STATUSES.includes(item.status)) {
+        byId.set(item.id, item);
+      } else {
+        // If status moved to published/rejected/draft in context, remove from queue
+        byId.delete(item.id);
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [resources, liveQueueResources]);
 
   // Filter items in review queue
-  const queueItems = resources.filter(r => {
+  const queueItems = reviewPool.filter(r => {
     if (filterTab === 'submitted' || filterTab === 'pending') return r.status === 'submitted' || r.status === 'pending';
     if (filterTab === 'under_review') return r.status === 'under_review';
     if (filterTab === 'needs_revision') return r.status === 'needs_revision';
     if (filterTab === 'approved') return r.status === 'approved';
-    return r.status === 'pending' || r.status === 'submitted' || r.status === 'under_review' || r.status === 'needs_revision' || r.status === 'approved';
+    return REVIEW_QUEUE_STATUSES.includes(r.status);
   });
 
   const openActionDialog = (res: ResourceItem, action: ResourceStatus) => {
@@ -61,7 +115,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
     }
   };
 
-  const handleExecuteAction = () => {
+  const handleExecuteAction = async () => {
     if (!selectedRes || !reviewAction) return;
 
     if (reviewAction === 'needs_revision' && !commentText.trim()) {
@@ -69,18 +123,24 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
       return;
     }
 
-    reviewResource(selectedRes.id, reviewAction, commentText.trim());
+    const targetId = selectedRes.id;
+    const targetAction = reviewAction;
+    const trimmedComment = commentText.trim();
     setSelectedRes(null);
     setReviewAction(null);
     setCommentText('');
+    await reviewResource(targetId, targetAction, trimmedComment);
+    await fetchReviewQueue();
   };
 
-  const handleDirectPublish = (id: string) => {
-    publishResource(id);
+  const handleDirectPublish = async (id: string) => {
+    await publishResource(id);
+    await fetchReviewQueue();
   };
 
-  const handleStartReview = (id: string) => {
-    startReview(id);
+  const handleStartReview = async (id: string) => {
+    await startReview(id);
+    await fetchReviewQueue();
   };
 
   return (
@@ -101,53 +161,77 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
           </p>
         </div>
 
-        {/* Filter Tabs */}
-        <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1.5 rounded-2xl text-xs font-bold self-start md:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
           <button
-            onClick={() => setFilterTab('all')}
-            className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
-              filterTab === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            type="button"
+            onClick={() => void fetchReviewQueue()}
+            disabled={isLoadingQueue}
+            className="px-3 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            الكل ({resources.filter(r => r.status !== 'published' && r.status !== 'draft').length})
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingQueue ? 'animate-spin' : ''}`} />
+            <span>تحديث القائمة</span>
           </button>
-          <button
-            onClick={() => setFilterTab('pending')}
-            className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
-              filterTab === 'pending' || filterTab === 'submitted' ? 'bg-amber-500 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            قيد المراجعة ({resources.filter(r => r.status === 'pending' || r.status === 'submitted').length})
-          </button>
-          <button
-            onClick={() => setFilterTab('under_review')}
-            className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
-              filterTab === 'under_review' ? 'bg-sky-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            قيد المراجعة ({resources.filter(r => r.status === 'under_review').length})
-          </button>
-          <button
-            onClick={() => setFilterTab('needs_revision')}
-            className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
-              filterTab === 'needs_revision' ? 'bg-orange-500 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            تحتاج تعديل ({resources.filter(r => r.status === 'needs_revision').length})
-          </button>
-          <button
-            onClick={() => setFilterTab('approved')}
-            className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
-              filterTab === 'approved' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            معتمدة ({resources.filter(r => r.status === 'approved').length})
-          </button>
+
+          {/* Filter Tabs */}
+          <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1.5 rounded-2xl text-xs font-bold">
+            <button
+              onClick={() => setFilterTab('all')}
+              className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
+                filterTab === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              الكل ({reviewPool.length})
+            </button>
+            <button
+              onClick={() => setFilterTab('pending')}
+              className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
+                filterTab === 'pending' || filterTab === 'submitted' ? 'bg-amber-500 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              قيد المراجعة ({reviewPool.filter(r => r.status === 'pending' || r.status === 'submitted').length})
+            </button>
+            <button
+              onClick={() => setFilterTab('under_review')}
+              className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
+                filterTab === 'under_review' ? 'bg-sky-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              قيد التحكيم ({reviewPool.filter(r => r.status === 'under_review').length})
+            </button>
+            <button
+              onClick={() => setFilterTab('needs_revision')}
+              className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
+                filterTab === 'needs_revision' ? 'bg-orange-500 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              تحتاج تعديل ({reviewPool.filter(r => r.status === 'needs_revision').length})
+            </button>
+            <button
+              onClick={() => setFilterTab('approved')}
+              className={`px-3 py-1.5 rounded-xl transition-all cursor-pointer ${
+                filterTab === 'approved' ? 'bg-emerald-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              معتمدة ({reviewPool.filter(r => r.status === 'approved').length})
+            </button>
+          </div>
         </div>
       </div>
 
+      {queueError && (
+        <div className="mb-6 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+          <span>تعذر تحديث قائمة المراجعة من قاعدة البيانات: {queueError}</span>
+        </div>
+      )}
+
       {/* Queue Table / Cards */}
-      {queueItems.length === 0 ? (
+      {isLoadingQueue && queueItems.length === 0 ? (
+        <div className="bg-white rounded-3xl p-12 text-center border border-slate-200 shadow-sm max-w-lg mx-auto">
+          <Loader2 className="w-8 h-8 text-amber-600 animate-spin mx-auto mb-3" />
+          <p className="text-sm font-bold text-slate-700">جارٍ جلب الموارد قيد المراجعة من Supabase...</p>
+        </div>
+      ) : queueItems.length === 0 ? (
         <div className="bg-white rounded-3xl p-12 text-center border border-slate-200 shadow-sm max-w-lg mx-auto">
           <div className="w-16 h-16 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-4">
             <CheckCircle2 className="w-8 h-8" />

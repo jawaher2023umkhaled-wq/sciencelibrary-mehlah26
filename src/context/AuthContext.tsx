@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { UserProfile, UserRole } from '../types';
 import { storageService } from '../services/storageService';
 import { supabase } from '../services/supabase';
@@ -34,10 +34,10 @@ export const isAuthorizedAdmin = (email?: string | null): boolean => {
 };
 
 /**
- * Computes a strictly verified and trusted role for the given user profile.
+ * Computes a strictly verified and trusted security role for the given user profile.
  * - Only the official admin email (sciencelibrary8@gmail.com) can ever hold administrator privileges.
  * - Any unauthorized user claiming or spoofing administrator/admin role is forced to 'user'.
- * - Regular users cannot self-escalate or bypass role security.
+ * - Reviewer role is honored only when resolved from public.user_roles.
  */
 export const computeTrustedRole = (userProfile: UserProfile | null): UserRole => {
   if (!userProfile || !userProfile.email) return 'user';
@@ -45,10 +45,6 @@ export const computeTrustedRole = (userProfile: UserProfile | null): UserRole =>
 
   // 1. Strict Administrator binding: Only sciencelibrary8@gmail.com can hold admin permissions
   if (isAuthorizedAdmin(cleanEmail)) {
-    // If the authorized admin has explicitly chosen to preview user or reviewer view
-    if (userProfile.role === 'user' || userProfile.role === 'reviewer') {
-      return userProfile.role;
-    }
     return 'administrator';
   }
 
@@ -57,12 +53,20 @@ export const computeTrustedRole = (userProfile: UserProfile | null): UserRole =>
     return 'user';
   }
 
-  // 3. Reviewer role is only permitted for non-admin users if verified
+  // 3. Reviewer role is only permitted for non-admin users when verified from public.user_roles
   if (userProfile.role === 'reviewer') {
     return 'reviewer';
   }
 
   return 'user';
+};
+
+type SupabaseAuthUserShape = {
+  id: string;
+  email?: string;
+  user_metadata?: Record<string, unknown>;
+  created_at?: string;
+  last_sign_in_at?: string;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -72,26 +76,76 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Default user state is strictly unauthenticated (null) on app initialization
   const [user, setUser] = useState<UserProfile | null>(null);
   const [isLoadingAuth, setIsLoadingAuth] = useState<boolean>(true);
+  // Ephemeral UI-only preview role strictly for the official administrator (never persisted or used to alter user.role)
+  const [adminPreviewRole, setAdminPreviewRole] = useState<UserRole | null>(null);
 
-  // Stored registered accounts
+  const authSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const currentUserIdRef = useRef<string | null>(null);
+
+  // Stored registered accounts list for admin directory display (never used as auth/role proof)
   const [users, setUsers] = useState<UserProfile[]>(() => {
     try {
       const stored = localStorage.getItem(STORAGE_KEY_USERS);
-      if (stored) return JSON.parse(stored);
+      if (stored) {
+        const parsed = JSON.parse(stored) as UserProfile[];
+        return Array.isArray(parsed)
+          ? parsed.map(u => ({
+              ...u,
+              role: isAuthorizedAdmin(u.email) ? 'administrator' : 'user'
+            }))
+          : [];
+      }
     } catch (e) {
       console.error(e);
     }
     return [];
   });
 
-  // Map Supabase User or Session to Platform UserProfile
-  const mapSupabaseUserToProfile = (authUser: { id: string; email?: string; user_metadata?: Record<string, unknown>; created_at?: string; last_sign_in_at?: string }): UserProfile => {
+  // Resolve authoritative role strictly from OFFICIAL_ADMIN_EMAIL or Supabase public.user_roles.
+  // Never reads user_metadata.role or localStorage. Fails closed to 'user'.
+  const fetchAuthoritativeRole = useCallback(async (authUser: { id: string; email?: string | null }): Promise<UserRole> => {
+    if (isAuthorizedAdmin(authUser.email)) {
+      return 'administrator';
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('user_roles')
+        .select('role')
+        .eq('user_id', authUser.id)
+        .eq('role', 'reviewer')
+        .maybeSingle();
+
+      if (error) {
+        console.warn('تعذر التحقق من دور المراجع في public.user_roles:', error.message);
+        return 'user';
+      }
+
+      if (data && data.role === 'reviewer') {
+        return 'reviewer';
+      }
+
+      return 'user';
+    } catch (err) {
+      console.warn('خطأ غير متوقع أثناء قراءة صلاحية المستخدم من Supabase:', err);
+      return 'user';
+    }
+  }, []);
+
+  // Map Supabase User to Platform UserProfile using only verified role
+  const mapSupabaseUserToProfile = (authUser: SupabaseAuthUserShape, verifiedRole: UserRole): UserProfile => {
     const email = (authUser.email || '').trim().toLowerCase();
     const isAdmin = isAuthorizedAdmin(email);
-    const metaRole = authUser.user_metadata?.role as UserRole | undefined;
-    // Strict RBAC: only sciencelibrary8@gmail.com can be administrator
-    const assignedRole: UserRole = isAdmin ? 'administrator' : (metaRole === 'administrator' || metaRole === 'admin' ? 'user' : (metaRole || 'user'));
-    const assignedDisplayName = (authUser.user_metadata?.displayName as string) || (authUser.user_metadata?.full_name as string) || (isAdmin ? 'مدير مكتبة العلوم الرقمية' : email.split('@')[0]);
+    const assignedRole: UserRole = isAdmin
+      ? 'administrator'
+      : verifiedRole === 'reviewer'
+      ? 'reviewer'
+      : 'user';
+    const assignedDisplayName =
+      (authUser.user_metadata?.displayName as string) ||
+      (authUser.user_metadata?.full_name as string) ||
+      (isAdmin ? 'مدير مكتبة العلوم الرقمية' : email.split('@')[0]);
 
     return {
       id: authUser.id,
@@ -107,63 +161,103 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   };
 
-  // Require active authentication check via Supabase (supabase.auth.getSession()) on initialization
+  const clearAuthState = useCallback(() => {
+    currentUserIdRef.current = null;
+    setUser(null);
+    setAdminPreviewRole(null);
+    try {
+      localStorage.removeItem(STORAGE_KEY_AUTH);
+      localStorage.removeItem('maktabat_aloloom_current_user_v2');
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
+  // Resolve and apply authenticated user + database role with monotonic sequence guard against races
+  const syncVerifiedUser = useCallback(
+    async (
+      authUser: SupabaseAuthUserShape,
+      seq: number,
+      options?: { verifySessionWithServer?: boolean }
+    ): Promise<UserProfile | null> => {
+      let verifiedAuthUser = authUser;
+
+      if (options?.verifySessionWithServer) {
+        const { data: userData, error: userErr } = await supabase.auth.getUser();
+        if (!isMountedRef.current || seq !== authSeqRef.current) {
+          return null;
+        }
+        if (userErr || !userData?.user) {
+          console.warn('Supabase getUser verification failed:', userErr?.message);
+          clearAuthState();
+          return null;
+        }
+        verifiedAuthUser = userData.user;
+      }
+
+      const verifiedRole = await fetchAuthoritativeRole(verifiedAuthUser);
+      if (!isMountedRef.current || seq !== authSeqRef.current) {
+        return null;
+      }
+
+      const profile = mapSupabaseUserToProfile(verifiedAuthUser, verifiedRole);
+      profile.role = computeTrustedRole(profile);
+
+      const previousUserId = currentUserIdRef.current;
+      currentUserIdRef.current = profile.id;
+
+      if (previousUserId !== profile.id || !isAuthorizedAdmin(profile.email)) {
+        setAdminPreviewRole(null);
+      }
+
+      setUser(profile);
+      setUsers(prev => {
+        if (prev.some(u => u.id === profile.id || u.email.toLowerCase() === profile.email.toLowerCase())) {
+          return prev.map(u => (u.id === profile.id ? { ...u, ...profile } : u));
+        }
+        return [...prev, profile];
+      });
+
+      return profile;
+    },
+    [clearAuthState, fetchAuthoritativeRole]
+  );
+
+  // Require active authentication check via Supabase on initialization and auth state transitions
   useEffect(() => {
-    let isMounted = true;
+    isMountedRef.current = true;
 
     async function checkSupabaseSession() {
+      const seq = ++authSeqRef.current;
+      setIsLoadingAuth(true);
+
       try {
-        setIsLoadingAuth(true);
-        // Clear any legacy mock sessions from storage
+        // Clear any legacy or cached auth payloads; localStorage is never proof of authentication
         localStorage.removeItem('maktabat_aloloom_current_user_v2');
+        localStorage.removeItem(STORAGE_KEY_AUTH);
 
         const { data: { session }, error } = await supabase.auth.getSession();
-        
+
+        if (!isMountedRef.current || seq !== authSeqRef.current) {
+          return;
+        }
+
         if (error) {
           console.warn('Supabase getSession warning:', error.message);
         }
 
-        if (isMounted) {
-          if (session?.user) {
-            const profile = mapSupabaseUserToProfile(session.user);
-            setUser(profile);
-            // Sync with local registered user list if not present
-            setUsers(prev => {
-              if (prev.some(u => u.id === profile.id || u.email.toLowerCase() === profile.email.toLowerCase())) {
-                return prev.map(u => (u.id === profile.id ? { ...u, ...profile } : u));
-              }
-              return [...prev, profile];
-            });
-          } else {
-            // Check fallback active storage token only if verified
-            const stored = localStorage.getItem(STORAGE_KEY_AUTH);
-            if (stored) {
-              try {
-                const parsed = JSON.parse(stored);
-                // Ensure it has valid structure and is not an unverified mock
-                if (parsed && parsed.id && parsed.email) {
-                  // SECURITY HARDENING: Re-validate role strictly against verified identity
-                  parsed.role = computeTrustedRole(parsed);
-                  localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(parsed));
-                  setUser(parsed);
-                } else {
-                  setUser(null);
-                }
-              } catch {
-                setUser(null);
-              }
-            } else {
-              setUser(null);
-            }
-          }
+        if (session?.access_token && session?.user) {
+          await syncVerifiedUser(session.user, seq, { verifySessionWithServer: true });
+        } else {
+          clearAuthState();
         }
       } catch (err) {
         console.error('Active authentication check error:', err);
-        if (isMounted) {
-          setUser(null);
+        if (isMountedRef.current && seq === authSeqRef.current) {
+          clearAuthState();
         }
       } finally {
-        if (isMounted) {
+        if (isMountedRef.current && seq === authSeqRef.current) {
           setIsLoadingAuth(false);
         }
       }
@@ -172,32 +266,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     checkSupabaseSession();
 
     // Listen for auth state changes from Supabase
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.user) {
-        const profile = mapSupabaseUserToProfile(session.user);
-        profile.role = computeTrustedRole(profile);
-        setUser(profile);
-        try {
-          localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(profile));
-        } catch (e) {
-          console.error(e);
-        }
-      } else {
-        setUser(null);
-        try {
-          localStorage.removeItem(STORAGE_KEY_AUTH);
-        } catch (e) {
-          console.error(e);
-        }
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'INITIAL_SESSION') {
+        return;
       }
-      setIsLoadingAuth(false);
+
+      if (event === 'SIGNED_OUT' || !session?.user || !session?.access_token) {
+        authSeqRef.current += 1;
+        if (isMountedRef.current) {
+          clearAuthState();
+          setIsLoadingAuth(false);
+        }
+        return;
+      }
+
+      const seq = ++authSeqRef.current;
+      const isUserSwitch = currentUserIdRef.current !== session.user.id;
+
+      if (isMountedRef.current && isUserSwitch) {
+        // Prevent showing a stale user or unverified privilege while resolving the new session's DB role
+        currentUserIdRef.current = null;
+        setUser(null);
+        setAdminPreviewRole(null);
+        setIsLoadingAuth(true);
+      }
+
+      void (async () => {
+        try {
+          await syncVerifiedUser(session.user, seq, { verifySessionWithServer: true });
+        } catch (err) {
+          console.error('Auth state change resolution error:', err);
+          if (isMountedRef.current && seq === authSeqRef.current) {
+            clearAuthState();
+          }
+        } finally {
+          if (isMountedRef.current && seq === authSeqRef.current) {
+            setIsLoadingAuth(false);
+          }
+        }
+      })();
     });
 
     return () => {
-      isMounted = false;
+      isMountedRef.current = false;
+      authSeqRef.current += 1;
       subscription.unsubscribe();
     };
-  }, [adminEmail]);
+  }, [clearAuthState, syncVerifiedUser]);
 
   useEffect(() => {
     try {
@@ -212,7 +327,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminEmailState(newEmail);
   };
 
-  // Login via Supabase active authentication
+  // Login via Supabase active authentication and verified public.user_roles lookup
   const login = async (email: string, password?: string): Promise<{ success: boolean; error?: string }> => {
     const cleanEmail = email.trim().toLowerCase();
 
@@ -230,12 +345,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: error.message };
       }
 
-      if (data?.user) {
-        const profile = mapSupabaseUserToProfile(data.user);
-        profile.role = computeTrustedRole(profile);
-        setUser(profile);
-        localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(profile));
-        return { success: true };
+      if (data?.session?.access_token && data?.user) {
+        const seq = ++authSeqRef.current;
+        if (currentUserIdRef.current !== data.user.id) {
+          currentUserIdRef.current = null;
+          setUser(null);
+          setAdminPreviewRole(null);
+        }
+        setIsLoadingAuth(true);
+
+        try {
+          const profile = await syncVerifiedUser(data.user, seq, { verifySessionWithServer: false });
+          if (seq !== authSeqRef.current) {
+            return { success: !!currentUserIdRef.current };
+          }
+          if (!profile) {
+            return { success: false, error: 'تعذر التحقق من جلسة المستخدم وصلاحياته' };
+          }
+          return { success: true };
+        } finally {
+          if (isMountedRef.current && seq === authSeqRef.current) {
+            setIsLoadingAuth(false);
+          }
+        }
       }
 
       return { success: false, error: 'تعذر الحصول على جلسة دخول نشطة من Supabase' };
@@ -256,6 +388,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
       if (error) {
         console.warn('Supabase Google OAuth:', error.message);
+        return false;
       }
       return true;
     } catch (e) {
@@ -274,11 +407,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return true;
   };
 
-  // Register via Supabase
+  // Register via Supabase (never grants or trusts user_metadata.role)
   const register = async (name: string, email: string, password?: string, school?: string): Promise<{ success: boolean; error?: string }> => {
     const cleanEmail = email.trim().toLowerCase();
-    const isAdmin = isAuthorizedAdmin(cleanEmail);
-    const assignedRole: UserRole = isAdmin ? 'administrator' : 'user';
 
     if (!password || password.length < 6) {
       return { success: false, error: 'يجب أن تتكون كلمة المرور من 6 أحرف أو أرقام على الأقل' };
@@ -291,8 +422,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         options: {
           data: {
             displayName: name.trim(),
-            school: school || 'مدرسة محلاح للبنات (5–12)',
-            role: assignedRole
+            school: school || 'مدرسة محلاح للبنات (5–12)'
           }
         }
       });
@@ -301,11 +431,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: error.message };
       }
 
-      if (data?.session && data?.user) {
-        const profile = mapSupabaseUserToProfile(data.user);
-        setUser(profile);
-        localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(profile));
-        return { success: true };
+      if (data?.session?.access_token && data?.user) {
+        const seq = ++authSeqRef.current;
+        currentUserIdRef.current = null;
+        setUser(null);
+        setAdminPreviewRole(null);
+        setIsLoadingAuth(true);
+
+        try {
+          const profile = await syncVerifiedUser(data.user, seq, { verifySessionWithServer: false });
+          if (seq !== authSeqRef.current) {
+            return { success: !!currentUserIdRef.current };
+          }
+          if (!profile) {
+            return { success: false, error: 'تعذر التحقق من جلسة التسجيل الجديدة' };
+          }
+          return { success: true };
+        } finally {
+          if (isMountedRef.current && seq === authSeqRef.current) {
+            setIsLoadingAuth(false);
+          }
+        }
       } else if (data?.user) {
         return {
           success: true,
@@ -322,59 +468,50 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Logout via Supabase
   const logout = async () => {
+    authSeqRef.current += 1;
+    clearAuthState();
+    setIsLoadingAuth(false);
+
     try {
       await supabase.auth.signOut();
     } catch (e) {
       console.warn('Supabase signOut error:', e);
     }
-    setUser(null);
-    localStorage.removeItem(STORAGE_KEY_AUTH);
   };
 
   const switchRole = (newRole: UserRole) => {
     if (!user) return;
-    // SECURITY HARDENING: Non-admin users are strictly forbidden from switching roles
+    // SECURITY HARDENING: Non-admin users are strictly forbidden from switching or previewing roles
     if (!isAuthorizedAdmin(user.email)) {
       console.warn('تنبيه أمني: محاولة غير مصرح بها لتبديل الأدوار تم حظرها.');
       return;
     }
-    const safeRole: UserRole = isAuthorizedAdmin(user.email) ? newRole : 'user';
-    const updated = { ...user, role: safeRole };
-    setUser(updated);
-    setUsers(prev => prev.map(u => (u.id === user.id ? updated : u)));
-    localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(updated));
+
+    // View-only UI preview strictly for the official administrator in memory:
+    // Never mutates user.role, never writes to localStorage, and never alters DB privileges.
+    if (newRole === 'user' || newRole === 'reviewer') {
+      setAdminPreviewRole(newRole);
+    } else {
+      setAdminPreviewRole(null);
+    }
   };
 
-  const updateUserRole = (userId: string, newRole: UserRole) => {
-    // SECURITY HARDENING: Only the authorized official admin can modify roles
+  const updateUserRole = (_userId: string, _newRole: UserRole) => {
     if (!user || !isAuthorizedAdmin(user.email)) {
       console.warn('تنبيه أمني: لا يمكن تعديل أدوار المستخدمين إلا من حساب المديرة الرسمي.');
       return;
     }
 
-    setUsers(prev => prev.map(u => {
-      if (u.id === userId) {
-        const targetEmail = (u.email || '').trim().toLowerCase();
-        // Administrator role is exclusively reserved for OFFICIAL_ADMIN_EMAIL
-        const safeRole: UserRole = isAuthorizedAdmin(targetEmail)
-          ? 'administrator'
-          : (newRole === 'administrator' || newRole === 'admin' ? 'user' : newRole);
-        return { ...u, role: safeRole };
-      }
-      return u;
-    }));
-
-    if (user && user.id === userId) {
-      const safeRole: UserRole = isAuthorizedAdmin(user.email)
-        ? newRole
-        : (newRole === 'administrator' || newRole === 'admin' ? 'user' : newRole);
-      const updated = { ...user, role: safeRole };
-      setUser(updated);
-      localStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify(updated));
-    }
+    // SECURITY HARDENING: Prevent client-side or localStorage privilege escalation.
+    // Reviewer role assignments must be managed exclusively in Supabase public.user_roles.
+    console.warn('تنبيه أمني: يتم إدارة صلاحية المراجع حصرياً عبر جدول public.user_roles في Supabase وليس عبر الواجهة المحلية.');
   };
 
-  const trustedRole = computeTrustedRole(user);
+  const realTrustedRole = computeTrustedRole(user);
+  const effectiveRole: UserRole =
+    user && isAuthorizedAdmin(user.email) && (adminPreviewRole === 'user' || adminPreviewRole === 'reviewer')
+      ? adminPreviewRole
+      : realTrustedRole;
 
   return (
     <AuthContext.Provider
@@ -382,7 +519,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         isAuthenticated: !!user,
         isLoadingAuth,
-        role: trustedRole,
+        role: effectiveRole,
         login,
         register,
         googleSignIn,

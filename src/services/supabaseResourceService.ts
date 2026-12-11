@@ -470,7 +470,7 @@ export function fromSupabaseRow(row: Record<string, unknown>): ResourceItem {
     || (isRawUrlImage ? rawUrl : 'https://images.unsplash.com/photo-1532094349884-543bc11b234d?auto=format&fit=crop&w=600&q=80');
 
   const rowStatus = row.status ? String(row.status) : undefined;
-  const status: ResourceStatus = (rowStatus as ResourceStatus) || 'published';
+  const status: ResourceStatus = (rowStatus as ResourceStatus) || 'pending';
   const userId = (row.user_id && isValidUuid(String(row.user_id))) ? String(row.user_id) : undefined;
   const authorId = userId || '';
   
@@ -598,13 +598,15 @@ export const supabaseResourceService = {
   },
 
   /**
-   * Fetch resources pending review from Supabase `resources` table.
+   * Fetch resources in the review workflow queue directly from Supabase `public.resources`.
    */
   async fetchPendingResources(): Promise<{ data: ResourceItem[]; isLive: boolean; error?: string }> {
     try {
+      const reviewStatuses: ResourceStatus[] = ['pending', 'submitted', 'under_review', 'needs_revision', 'approved'];
       const { data, error } = await supabase
         .from('resources')
         .select('*')
+        .in('status', reviewStatuses)
         .order('created_at', { ascending: false });
 
       if (error) {
@@ -614,8 +616,7 @@ export const supabaseResourceService = {
 
       if (data) {
         const mapped = data.map((row: Record<string, unknown>) => fromSupabaseRow(row));
-        const pending = mapped.filter(r => r && (r.status === 'pending' || r.status === 'submitted' || r.status === 'under_review'));
-        return { data: pending, isLive: true };
+        return { data: mapped, isLive: true };
       }
 
       return { data: [], isLive: true };
@@ -636,8 +637,9 @@ export const supabaseResourceService = {
    */
   async createResource(item: ResourceItem): Promise<{ data: ResourceItem | null; savedToSupabase: boolean; error?: string }> {
     try {
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      if (sessionErr || !sessionData?.session?.user) {
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      const authUser = userData?.user;
+      if (userErr || !authUser) {
         return {
           data: null,
           savedToSupabase: false,
@@ -645,10 +647,9 @@ export const supabaseResourceService = {
         };
       }
 
-      const sessionUser = sessionData.session.user;
-      const sessionEmail = (sessionUser.email || '').trim().toLowerCase();
+      const sessionEmail = (authUser.email || '').trim().toLowerCase();
       const isAdmin = sessionEmail === 'sciencelibrary8@gmail.com';
-      const authUserId = sessionUser.id;
+      const authUserId = authUser.id;
 
       if (!isValidUuid(authUserId)) {
         return {
@@ -724,7 +725,10 @@ export const supabaseResourceService = {
       }
 
       const now = new Date().toISOString();
-      const finalStatus: ResourceStatus = isAdmin ? (item.status || 'published') : 'pending';
+      const normalizedReqStatus = item.status === 'submitted' ? 'pending' : item.status;
+      const finalStatus: ResourceStatus = isAdmin
+        ? (normalizedReqStatus || 'published')
+        : (normalizedReqStatus === 'draft' ? 'draft' : 'pending');
       const finalPublishedAt: string | null = (isAdmin && finalStatus === 'published')
         ? (item.publishedAt || now)
         : null;
@@ -842,8 +846,9 @@ export const supabaseResourceService = {
     }
 
     try {
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      if (sessionErr || !sessionData?.session?.user) {
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      const authUser = userData?.user;
+      if (userErr || !authUser) {
         return {
           data: null,
           savedToSupabase: false,
@@ -851,8 +856,7 @@ export const supabaseResourceService = {
         };
       }
 
-      const sessionUser = sessionData.session.user;
-      const sessionEmail = (sessionUser.email || '').trim().toLowerCase();
+      const sessionEmail = (authUser.email || '').trim().toLowerCase();
       const isAdmin = sessionEmail === 'sciencelibrary8@gmail.com';
 
       // Security check: non-admin cannot publish or approve resources
@@ -1028,8 +1032,9 @@ export const supabaseResourceService = {
     }
 
     try {
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      if (sessionErr || !sessionData?.session?.user) {
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      const authUser = userData?.user;
+      if (userErr || !authUser) {
         return {
           data: null,
           savedToSupabase: false,
@@ -1037,7 +1042,7 @@ export const supabaseResourceService = {
         };
       }
 
-      const sessionEmail = (sessionData.session.user.email || '').trim().toLowerCase();
+      const sessionEmail = (authUser.email || '').trim().toLowerCase();
       if (sessionEmail !== 'sciencelibrary8@gmail.com') {
         return {
           data: null,
@@ -1091,8 +1096,9 @@ export const supabaseResourceService = {
     }
 
     try {
-      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-      if (sessionErr || !sessionData?.session?.user) {
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      const authUser = userData?.user;
+      if (userErr || !authUser) {
         return {
           data: null,
           savedToSupabase: false,
@@ -1100,7 +1106,7 @@ export const supabaseResourceService = {
         };
       }
 
-      const sessionEmail = (sessionData.session.user.email || '').trim().toLowerCase();
+      const sessionEmail = (authUser.email || '').trim().toLowerCase();
       if (sessionEmail !== 'sciencelibrary8@gmail.com') {
         return {
           data: null,

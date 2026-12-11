@@ -62,6 +62,7 @@ const MainApp: React.FC = () => {
   });
 
   const [isInsertModalOpen, setIsInsertModalOpen] = useState(false);
+  const [insertPrefill, setInsertPrefill] = useState<Partial<ResourceItem> | null>(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isAboutModalOpen, setIsAboutModalOpen] = useState(false);
 
@@ -149,6 +150,7 @@ const MainApp: React.FC = () => {
       return;
     }
     setEditingResource(null);
+    setInsertPrefill(null);
     setIsInsertModalOpen(true);
   };
 
@@ -162,6 +164,7 @@ const MainApp: React.FC = () => {
       showToast('تعذر فتح المورد للتعديل: بيانات المورد غير متوفرة', 'warning');
       return;
     }
+    setInsertPrefill(null);
     setEditingResource(resource);
     setIsInsertModalOpen(true);
   };
@@ -291,11 +294,13 @@ const MainApp: React.FC = () => {
                   handleNavigate('library');
                 }}
                 onOpenInsert={(prefill) => {
-                  if (prefill) {
-                    setEditingResource({
-                      ...prefill
-                    } as any);
+                  if (!isAuthenticated || !user) {
+                    showToast('يرجى تسجيل الدخول لإدراج موارد تعليمية جديدة', 'info');
+                    handleNavigate('login');
+                    return;
                   }
+                  setEditingResource(null);
+                  setInsertPrefill(prefill || null);
                   setIsInsertModalOpen(true);
                 }}
               />
@@ -405,6 +410,7 @@ const MainApp: React.FC = () => {
         onReset={() => {
           setIsInsertModalOpen(false);
           setEditingResource(null);
+          setInsertPrefill(null);
         }}
       >
         <InsertResourceModal
@@ -412,8 +418,10 @@ const MainApp: React.FC = () => {
           onClose={() => {
             setIsInsertModalOpen(false);
             setEditingResource(null);
+            setInsertPrefill(null);
           }}
           resourceToEdit={editingResource}
+          initialPrefill={insertPrefill}
         />
       </ErrorBoundary>
 
