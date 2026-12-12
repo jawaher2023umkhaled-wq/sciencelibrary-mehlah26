@@ -260,7 +260,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
       if (result.success === true && result.savedToSupabase === true) {
         const successMessage =
           targetAction === 'approved'
-            ? 'تم قبول المورد بنجاح في قاعدة البيانات.'
+            ? 'تم اعتماد المورد بنجاح. أصبح جاهزاً للنشر في المكتبة'
             : targetAction === 'needs_revision'
             ? 'تم إرجاع المورد للتعديل بنجاح مع توثيق الملاحظات.'
             : 'تم رفض المورد بنجاح وتوثيق القرار.';
@@ -272,6 +272,15 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
 
         setLiveQueueResources(prev => (prev ? prev.filter(item => item.id !== targetId) : prev));
         await fetchReviewQueue({ force: true });
+
+        if (!isMountedRef.current) {
+          return;
+        }
+
+        if (targetAction === 'approved' && isAdminRole(role)) {
+          setFilterTab('approved');
+        }
+
         showToast(successMessage, 'success');
       } else {
         const errMessage = result.error || 'تعذر حفظ قرار المراجعة في Supabase.';
