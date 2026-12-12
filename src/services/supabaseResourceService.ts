@@ -3,6 +3,9 @@ import { ResourceItem, PreviewType, ResourceStatus, isPdfResource, isPptxResourc
 import { resolveVideoSource, getYouTubeThumbnailUrl, parseYouTubeVideoId } from '../utils/videoUtils';
 import { getSimulationContent } from '../data/simulations';
 
+export type ReviewDecision = 'approved' | 'needs_revision' | 'rejected';
+const VALID_REVIEW_DECISIONS: ReadonlyArray<ReviewDecision> = ['approved', 'needs_revision', 'rejected'];
+
 /**
  * Validates whether a string is a standard RFC4122 v4 UUID.
  */
@@ -598,11 +601,12 @@ export const supabaseResourceService = {
   },
 
   /**
-   * Fetch resources in the review workflow queue directly from Supabase `public.resources`.
+   * Fetch shared resources awaiting review directly from Supabase `public.resources`.
+   * Relies strictly on Supabase RLS (`resources_reviewer_select_policy` for reviewers, admin policy for administrator).
    */
   async fetchPendingResources(): Promise<{ data: ResourceItem[]; isLive: boolean; error?: string }> {
     try {
-      const reviewStatuses: ResourceStatus[] = ['pending', 'submitted', 'under_review', 'needs_revision', 'approved'];
+      const reviewStatuses: ResourceStatus[] = ['submitted', 'pending', 'under_review'];
       const { data, error } = await supabase
         .from('resources')
         .select('*')
@@ -624,6 +628,84 @@ export const supabaseResourceService = {
       const message = err instanceof Error ? err.message : String(err);
       console.error('Supabase fetchPendingResources exception:', message);
       return { data: [], isLive: false, error: message };
+    }
+  },
+
+  /**
+   * Execute an atomic review decision via the Supabase `review_resource` RPC.
+   * Does not mutate `resources.status` or insert into `resource_reviews` directly from the client.
+   * Note: `review_resource` returns VOID (`data: null` on success), so success is determined by absence of `error`.
+   */
+  async reviewResource(
+    resourceId: string,
+    decision: ReviewDecision,
+    comment: string = ''
+  ): Promise<{ success: boolean; savedToSupabase: boolean; error?: string }> {
+    const cleanResourceId = typeof resourceId === 'string' ? resourceId.trim() : '';
+    if (!cleanResourceId) {
+      return {
+        success: false,
+        savedToSupabase: false,
+        error: 'معرف المورد مطلوب لتنفيذ قرار المراجعة.'
+      };
+    }
+
+    if (!isValidUuid(cleanResourceId)) {
+      return {
+        success: false,
+        savedToSupabase: false,
+        error: `معرف المورد ليس بصيغة UUID صالحة: ${resourceId}`
+      };
+    }
+
+    if (!VALID_REVIEW_DECISIONS.includes(decision)) {
+      return {
+        success: false,
+        savedToSupabase: false,
+        error: 'قرار المراجعة غير صالح. القيم المعتمدة هي: approved أو needs_revision أو rejected.'
+      };
+    }
+
+    const trimmedComment = typeof comment === 'string' ? comment.trim() : '';
+    if ((decision === 'needs_revision' || decision === 'rejected') && trimmedComment.length === 0) {
+      return {
+        success: false,
+        savedToSupabase: false,
+        error: 'التعليق إلزامي عند إرجاع المورد للتعديل أو رفضه.'
+      };
+    }
+
+    try {
+      const { data: userData, error: userErr } = await supabase.auth.getUser();
+      const authUser = userData?.user;
+      if (userErr || !authUser) {
+        return {
+          success: false,
+          savedToSupabase: false,
+          error: 'لا توجد جلسة مصادقة نشطة في Supabase. يرجى تسجيل الدخول أولاً لتنفيذ قرار المراجعة.'
+        };
+      }
+
+      const { error, status } = await supabase.rpc('review_resource', {
+        p_resource_id: cleanResourceId,
+        p_decision: decision,
+        p_comment: trimmedComment
+      });
+
+      if (error) {
+        console.error('Supabase review_resource RPC rejected:', error, 'status:', status);
+        return {
+          success: false,
+          savedToSupabase: false,
+          error: formatSupabaseMutationError(error, status)
+        };
+      }
+
+      return { success: true, savedToSupabase: true };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Supabase review_resource RPC exception:', message);
+      return { success: false, savedToSupabase: false, error: message };
     }
   },
 
