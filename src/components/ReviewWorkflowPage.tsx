@@ -78,6 +78,14 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
     [user?.id]
   );
 
+  const isSelfReviewBlocked = useCallback(
+    (res: ResourceItem): boolean => {
+      if (isAdminRole(role)) return false;
+      return isOwnResource(res);
+    },
+    [isOwnResource, role]
+  );
+
   const fetchReviewQueue = useCallback(async (options?: { force?: boolean }) => {
     // Wait until AuthContext finishes verifying session and DB/admin role
     if (isLoadingAuth) {
@@ -200,7 +208,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
   const openActionDialog = (res: ResourceItem, action: ReviewDecision) => {
     if (isSubmittingReview || busyResourceId) return;
 
-    if (isOwnResource(res)) {
+    if (isSelfReviewBlocked(res)) {
       showToast('لا يمكن مراجعة أو اعتماد أو رفض موردك الشخصي.', 'warning');
       return;
     }
@@ -221,7 +229,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
       return;
     }
 
-    if (isOwnResource(selectedRes)) {
+    if (isSelfReviewBlocked(selectedRes)) {
       const selfMsg = 'لا يمكن مراجعة المورد الشخصي؛ تتولى قاعدة البيانات التحقق النهائي من عدم مراجعة المالك لمورده.';
       setActionError(selfMsg);
       showToast(selfMsg, 'warning');
@@ -292,7 +300,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
 
   const handleStartReview = async (res: ResourceItem) => {
     if (busyResourceId || isSubmittingReview) return;
-    if (isOwnResource(res)) {
+    if (isSelfReviewBlocked(res)) {
       showToast('لا يمكن بدء مراجعة موردك الشخصي.', 'warning');
       return;
     }
@@ -468,7 +476,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
       ) : (
         <div className="space-y-4">
           {queueItems.map((res) => {
-            const ownResource = isOwnResource(res);
+            const selfReviewBlocked = isSelfReviewBlocked(res);
             const isReviewable = REVIEWABLE_STATUSES.includes(res.status);
             const isCardBusy = isSubmittingReview || busyResourceId === res.id;
 
@@ -503,7 +511,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
                         }`}>
                           {res.status === 'pending' || res.status === 'submitted' ? 'قيد المراجعة' : res.status === 'under_review' ? 'قيد المراجعة الفعالة' : res.status === 'needs_revision' ? 'يحتاج إلى تعديل' : res.status === 'approved' ? 'معتمد' : 'مسودة'}
                         </span>
-                        {ownResource && isReviewable && (
+                        {selfReviewBlocked && isReviewable && (
                           <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
                             موردك الشخصي (لا يُراجع ذاتياً)
                           </span>
@@ -561,8 +569,8 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleStartReview(res)}
-                        disabled={isCardBusy || ownResource}
-                        title={ownResource ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
+                        disabled={isCardBusy || selfReviewBlocked}
+                        title={selfReviewBlocked ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
                         className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <Clock className="w-3.5 h-3.5" />
@@ -575,8 +583,8 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
                       <button
                         type="button"
                         onClick={() => openActionDialog(res, 'approved')}
-                        disabled={isCardBusy || ownResource}
-                        title={ownResource ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
+                        disabled={isCardBusy || selfReviewBlocked}
+                        title={selfReviewBlocked ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
                         className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -602,8 +610,8 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
                       <button
                         type="button"
                         onClick={() => openActionDialog(res, 'needs_revision')}
-                        disabled={isCardBusy || ownResource}
-                        title={ownResource ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
+                        disabled={isCardBusy || selfReviewBlocked}
+                        title={selfReviewBlocked ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
                         className="px-3.5 py-2 rounded-xl bg-orange-50 hover:bg-orange-100 text-orange-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer border border-orange-200 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
@@ -616,8 +624,8 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
                       <button
                         type="button"
                         onClick={() => openActionDialog(res, 'rejected')}
-                        disabled={isCardBusy || ownResource}
-                        title={ownResource ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
+                        disabled={isCardBusy || selfReviewBlocked}
+                        title={selfReviewBlocked ? 'لا يمكن مراجعة موردك الشخصي' : undefined}
                         className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer border border-rose-200 disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <XCircle className="w-3.5 h-3.5" />
