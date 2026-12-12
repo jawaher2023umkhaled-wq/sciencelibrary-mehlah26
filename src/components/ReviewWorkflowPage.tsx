@@ -1,8 +1,14 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useResources } from '../context/ResourceContext';
-import { useAuth } from '../context/AuthContext';
+import { useAuth, pushDiagLog, getDiagLogs, clearDiagLogs, subscribeDiagLogs, DiagLogEntry } from '../context/AuthContext';
 import { supabaseResourceService, ReviewDecision } from '../services/supabaseResourceService';
+import { supabase } from '../services/supabase';
 import { ResourceItem, ResourceStatus, isAdminRole, isVideoResource } from '../types';
+
+// Temporary diagnostic logger for live /review queue trace (never logs access_token or secrets)
+const logReviewDiag = (stage: string, details?: Record<string, unknown>) => {
+  pushDiagLog('ReviewWorkflowPage', stage, details);
+};
 import {
   ClipboardCheck,
   CheckCircle2,
@@ -21,8 +27,147 @@ import {
   RefreshCw,
   AlertCircle,
   Loader2,
-  ShieldAlert
+  ShieldAlert,
+  Copy,
+  Trash2,
+  Check,
+  Terminal
 } from 'lucide-react';
+
+// Temporary on-page diagnostic panel for mobile/tablet debugging without Console access
+const ReviewDiagnosticPanel: React.FC = () => {
+  const [entries, setEntries] = useState<DiagLogEntry[]>(() => getDiagLogs());
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setEntries(getDiagLogs());
+    return subscribeDiagLogs(() => {
+      setEntries(getDiagLogs());
+    });
+  }, []);
+
+  const formatEntryLine = (entry: DiagLogEntry, index: number): string => {
+    const detailsText = Object.keys(entry.details).length > 0 ? JSON.stringify(entry.details) : '{}';
+    return `${index + 1}. [+${entry.tMs}ms | ${entry.timeIso}] [DIAG][${entry.source}] ${entry.stage} ${detailsText}`;
+  };
+
+  const handleCopyLogs = async () => {
+    const text = entries.length > 0
+      ? entries.map((entry, idx) => formatEntryLine(entry, idx)).join('\n')
+      : 'لا توجد سجلات [DIAG] مسجلة حالياً.';
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
+  return (
+    <section
+      dir="rtl"
+      className="mb-6 rounded-2xl border border-slate-300 bg-slate-900 text-slate-100 shadow-sm overflow-hidden text-right"
+    >
+      <div className="px-4 py-3 bg-slate-800/90 border-b border-slate-700 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Terminal className="w-4 h-4 text-amber-400 shrink-0" />
+          <h2 className="text-xs sm:text-sm font-bold text-white">تشخيص تحميل الموارد</h2>
+          <span className="px-2 py-0.5 rounded-full bg-slate-700 text-amber-300 text-[11px] font-bold">
+            {entries.length} سجل
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCopyLogs()}
+            className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copied ? 'تم النسخ' : 'نسخ سجلات التشخيص'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => clearDiagLogs()}
+            className="px-3 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>مسح السجلات</span>
+          </button>
+        </div>
+      </div>
+
+      <div
+        dir="ltr"
+        className="max-h-72 overflow-y-auto p-3 space-y-1.5 font-mono text-[11px] leading-relaxed bg-slate-950/80 text-left"
+      >
+        {entries.length === 0 ? (
+          <p dir="rtl" className="text-slate-400 text-center py-4 font-sans text-xs">
+            لا توجد سجلات تشخيص [DIAG] حالياً.
+          </p>
+        ) : (
+          entries.map((entry, idx) => {
+            const hasErr =
+              entry.stage.includes('error') ||
+              entry.stage.includes('exception') ||
+              entry.stage.includes('failed') ||
+              Boolean(entry.details.error) ||
+              Boolean(entry.details.errorMessage) ||
+              entry.details.emptyWithUnconfirmedSession === true;
+            const isSkipped = entry.stage.includes('skipped') || entry.stage.includes('aborted');
+
+            return (
+              <div
+                key={entry.id}
+                className={`px-2.5 py-1.5 rounded-lg border break-all ${
+                  hasErr
+                    ? 'bg-rose-950/60 border-rose-800/80 text-rose-200'
+                    : isSkipped
+                    ? 'bg-amber-950/50 border-amber-800/70 text-amber-200'
+                    : 'bg-slate-900/90 border-slate-800 text-slate-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-400">#{idx + 1}</span>
+                  <span className="text-sky-400 font-semibold">[+{entry.tMs}ms]</span>
+                  <span className="text-emerald-400">[{entry.source}]</span>
+                  <span className="text-amber-300 font-bold">{entry.stage}</span>
+                </div>
+                <div className="text-slate-300 mt-0.5 whitespace-pre-wrap">
+                  {JSON.stringify(entry.details)}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+};
 
 interface ReviewWorkflowPageProps {
   onOpenDetails: (res: ResourceItem) => void;
@@ -36,9 +181,10 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
   onLaunch
 }) => {
   const { resources, reloadLiveResources, publishResource, startReview, showToast } = useResources();
-  const { user, role } = useAuth();
+  const { user, isAuthenticated, isLoadingAuth, role } = useAuth();
 
-  const hasReviewAccess = role === 'reviewer' || isAdminRole(role);
+  const isAuthReady = !isLoadingAuth && isAuthenticated && Boolean(user?.id);
+  const hasReviewAccess = isAuthReady && (role === 'reviewer' || isAdminRole(role));
 
   const [selectedRes, setSelectedRes] = useState<ResourceItem | null>(null);
   const [reviewAction, setReviewAction] = useState<ReviewDecision | null>(null);
@@ -50,10 +196,35 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
   const [expandedNotesId, setExpandedNotesId] = useState<string | null>(null);
   const [liveQueueResources, setLiveQueueResources] = useState<ResourceItem[] | null>(null);
   const [isLoadingQueue, setIsLoadingQueue] = useState<boolean>(true);
+  const [hasCompletedFetch, setHasCompletedFetch] = useState<boolean>(false);
   const [queueError, setQueueError] = useState<string | null>(null);
 
   const reloadLiveResourcesRef = useRef(reloadLiveResources);
   reloadLiveResourcesRef.current = reloadLiveResources;
+  const fetchSeqRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const inFlightKeyRef = useRef<string | null>(null);
+  const lastResolvedAuthKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    logReviewDiag('mount', {
+      isLoadingAuth,
+      isAuthenticated,
+      userId: user?.id ?? null,
+      role,
+      hasReviewAccess
+    });
+    return () => {
+      logReviewDiag('unmount', {
+        fetchSeq: fetchSeqRef.current,
+        inFlightKey: inFlightKeyRef.current
+      });
+      isMountedRef.current = false;
+      fetchSeqRef.current += 1;
+      inFlightKeyRef.current = null;
+    };
+  }, []);
 
   const isOwnResource = useCallback(
     (res: ResourceItem): boolean => {
@@ -63,48 +234,229 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
     [user?.id]
   );
 
-  const fetchReviewQueue = useCallback(async () => {
-    if (!hasReviewAccess) {
+  const fetchReviewQueue = useCallback(async (options?: { force?: boolean }) => {
+    logReviewDiag('fetchReviewQueue:entry', {
+      force: Boolean(options?.force),
+      isLoadingAuth,
+      isAuthenticated,
+      userId: user?.id ?? null,
+      role,
+      inFlightKey: inFlightKeyRef.current,
+      lastResolvedAuthKey: lastResolvedAuthKeyRef.current,
+      currentFetchSeq: fetchSeqRef.current
+    });
+
+    // Wait until AuthContext finishes verifying session and DB/admin role
+    if (isLoadingAuth) {
+      logReviewDiag('fetchReviewQueue:skipped', {
+        reason: 'isLoadingAuth_true'
+      });
+      setIsLoadingQueue(true);
+      return;
+    }
+
+    if (!isAuthenticated || !user?.id || !(role === 'reviewer' || isAdminRole(role))) {
+      logReviewDiag('fetchReviewQueue:skipped', {
+        reason: 'auth_or_role_not_ready',
+        isAuthenticated,
+        hasUserId: Boolean(user?.id),
+        role
+      });
+      fetchSeqRef.current += 1;
+      inFlightKeyRef.current = null;
+      lastResolvedAuthKeyRef.current = null;
       setLiveQueueResources([]);
+      setQueueError(null);
+      setHasCompletedFetch(true);
       setIsLoadingQueue(false);
       return;
     }
 
+    const authKey = `${user.id}:${role}`;
+    if (!options?.force && inFlightKeyRef.current === authKey) {
+      logReviewDiag('fetchReviewQueue:skipped', {
+        reason: 'inFlightKey_dedup',
+        authKey
+      });
+      return;
+    }
+
+    if (lastResolvedAuthKeyRef.current !== authKey && !options?.force) {
+      setLiveQueueResources(null);
+      setHasCompletedFetch(false);
+    }
+
+    const seq = ++fetchSeqRef.current;
+    inFlightKeyRef.current = authKey;
     setIsLoadingQueue(true);
     setQueueError(null);
+
+    const queueStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    logReviewDiag('fetchReviewQueue:start', {
+      seq,
+      authKey,
+      force: Boolean(options?.force)
+    });
+
     try {
-      const [pendingRes] = await Promise.all([
-        supabaseResourceService.fetchPendingResources(),
-        reloadLiveResourcesRef.current()
-      ]);
-      if (pendingRes.isLive) {
-        setLiveQueueResources(
-          pendingRes.data.filter(item => REVIEWABLE_STATUSES.includes(item.status))
+      const pendingPromise = (async () => {
+        const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const res = await supabaseResourceService.fetchPendingResources();
+        const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs);
+        logReviewDiag('fetchPendingResources:resolved', {
+          seq,
+          durationMs,
+          isLive: res.isLive,
+          count: res.data.length,
+          error: res.error ?? null
+        });
+        return res;
+      })();
+
+      const reloadPromise = (async () => {
+        const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        logReviewDiag('reloadLiveResources:start', { seq });
+        try {
+          await reloadLiveResourcesRef.current();
+          const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs);
+          logReviewDiag('reloadLiveResources:resolved', {
+            seq,
+            durationMs,
+            ok: true
+          });
+        } catch (reloadErr) {
+          const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs);
+          logReviewDiag('reloadLiveResources:error', {
+            seq,
+            durationMs,
+            error: reloadErr instanceof Error ? reloadErr.message : String(reloadErr)
+          });
+          throw reloadErr;
+        }
+      })();
+
+      const [pendingRes] = await Promise.all([pendingPromise, reloadPromise]);
+      const totalPromiseAllMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - queueStartMs);
+
+      const staleOrUnmounted = !isMountedRef.current || seq !== fetchSeqRef.current;
+      logReviewDiag('fetchReviewQueue:promise_all_done', {
+        seq,
+        activeSeq: fetchSeqRef.current,
+        isMounted: isMountedRef.current,
+        totalPromiseAllMs,
+        droppedBySeqOrUnmount: staleOrUnmounted
+      });
+
+      if (staleOrUnmounted) {
+        return;
+      }
+
+      // Diagnostic check #8: inspect whether the active Supabase session is confirmed when result is empty
+      try {
+        const { data: sessionCheck, error: sessionCheckErr } = await supabase.auth.getSession();
+        const activeSession = sessionCheck?.session ?? null;
+        const sessionConfirmed = Boolean(
+          activeSession?.access_token &&
+          activeSession?.user?.id &&
+          activeSession.user.id === user.id
         );
+        const isEmptyResult = pendingRes.data.length === 0;
+        logReviewDiag('fetchReviewQueue:session_confirmation_check', {
+          seq,
+          isLive: pendingRes.isLive,
+          resultCount: pendingRes.data.length,
+          isEmptyResult,
+          hasSession: Boolean(activeSession),
+          hasAccessToken: Boolean(activeSession?.access_token),
+          sessionUserMatches: activeSession?.user?.id === user.id,
+          sessionCheckError: sessionCheckErr?.message ?? null,
+          sessionConfirmed,
+          emptyWithUnconfirmedSession: pendingRes.isLive && isEmptyResult && !sessionConfirmed
+        });
+      } catch (sessionDiagErr) {
+        logReviewDiag('fetchReviewQueue:session_confirmation_error', {
+          seq,
+          error: sessionDiagErr instanceof Error ? sessionDiagErr.message : String(sessionDiagErr)
+        });
+      }
+
+      if (pendingRes.isLive) {
+        const filteredQueue = pendingRes.data.filter(item => REVIEWABLE_STATUSES.includes(item.status));
+        lastResolvedAuthKeyRef.current = authKey;
+        setLiveQueueResources(filteredQueue);
+        setQueueError(null);
+        logReviewDiag('fetchReviewQueue:applied_live_queue', {
+          seq,
+          rawCount: pendingRes.data.length,
+          reviewableCount: filteredQueue.length
+        });
       } else {
         setQueueError(pendingRes.error || 'تعذر جلب قائمة المراجعة من Supabase.');
+        logReviewDiag('fetchReviewQueue:failed_non_live', {
+          seq,
+          error: pendingRes.error ?? null
+        });
       }
+      setHasCompletedFetch(true);
     } catch (err: unknown) {
+      if (!isMountedRef.current || seq !== fetchSeqRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
+      logReviewDiag('fetchReviewQueue:exception', { seq, error: msg });
       setQueueError(msg);
+      setHasCompletedFetch(true);
     } finally {
-      setIsLoadingQueue(false);
+      if (inFlightKeyRef.current === authKey && seq === fetchSeqRef.current) {
+        inFlightKeyRef.current = null;
+      }
+      if (isMountedRef.current && seq === fetchSeqRef.current) {
+        setIsLoadingQueue(false);
+      }
+      logReviewDiag('fetchReviewQueue:finally', {
+        seq,
+        activeSeq: fetchSeqRef.current,
+        inFlightKeyAfter: inFlightKeyRef.current
+      });
     }
-  }, [hasReviewAccess]);
+  }, [isAuthenticated, isLoadingAuth, role, user?.id]);
 
   useEffect(() => {
+    logReviewDiag('effect:trigger_fetchReviewQueue', {
+      isLoadingAuth,
+      isAuthenticated,
+      userId: user?.id ?? null,
+      role
+    });
     void fetchReviewQueue();
   }, [fetchReviewQueue]);
 
+  useEffect(() => {
+    logReviewDiag('state_snapshot', {
+      isLoadingAuth,
+      isAuthenticated,
+      userId: user?.id ?? null,
+      role,
+      isLoadingQueue,
+      hasCompletedFetch,
+      liveQueueCount: liveQueueResources === null ? null : liveQueueResources.length,
+      contextResourcesCount: resources.length,
+      queueError
+    });
+  }, [isLoadingAuth, isAuthenticated, user?.id, role, isLoadingQueue, hasCompletedFetch, liveQueueResources, resources.length, queueError]);
+
   // Active shared review queue sourced directly from Supabase fetchPendingResources()
   const activeReviewPool = React.useMemo(() => {
+    if (!hasReviewAccess) return [];
     const base = liveQueueResources !== null
       ? liveQueueResources.filter(r => REVIEWABLE_STATUSES.includes(r.status))
-      : resources.filter(r => REVIEWABLE_STATUSES.includes(r.status));
+      : hasCompletedFetch
+      ? resources.filter(r => REVIEWABLE_STATUSES.includes(r.status))
+      : [];
     return [...base].sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-  }, [liveQueueResources, resources]);
+  }, [hasCompletedFetch, hasReviewAccess, liveQueueResources, resources]);
 
   // Admin-only secondary views for post-review tracking and publishing (approved !== published)
   const adminNeedsRevisionItems = React.useMemo(() => {
@@ -204,7 +556,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
         setActionError(null);
 
         setLiveQueueResources(prev => (prev ? prev.filter(item => item.id !== targetId) : prev));
-        await fetchReviewQueue();
+        await fetchReviewQueue({ force: true });
         showToast(successMessage, 'success');
       } else {
         const errMessage = result.error || 'تعذر حفظ قرار المراجعة في Supabase.';
@@ -225,7 +577,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
     setBusyResourceId(id);
     try {
       await publishResource(id);
-      await fetchReviewQueue();
+      await fetchReviewQueue({ force: true });
     } finally {
       setBusyResourceId(null);
     }
@@ -240,16 +592,29 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
     setBusyResourceId(res.id);
     try {
       await startReview(res.id);
-      await fetchReviewQueue();
+      await fetchReviewQueue({ force: true });
     } finally {
       setBusyResourceId(null);
     }
   };
 
+  if (isLoadingAuth) {
+    return (
+      <div className="py-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 animate-in fade-in">
+        <ReviewDiagnosticPanel />
+        <div className="max-w-2xl mx-auto text-center bg-white rounded-3xl p-12 border border-slate-200 shadow-sm">
+          <Loader2 className="w-8 h-8 text-amber-600 animate-spin mx-auto mb-3" />
+          <p className="text-sm font-bold text-slate-700">جارٍ التحقق من الجلسة وصلاحيات المراجعة...</p>
+        </div>
+      </div>
+    );
+  }
+
   if (!hasReviewAccess) {
     return (
-      <div className="py-16 max-w-2xl mx-auto px-4 text-center animate-in fade-in">
-        <div className="bg-white rounded-3xl p-10 border border-rose-200 shadow-sm">
+      <div className="py-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 animate-in fade-in">
+        <ReviewDiagnosticPanel />
+        <div className="max-w-2xl mx-auto text-center bg-white rounded-3xl p-10 border border-rose-200 shadow-sm">
           <div className="w-16 h-16 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-4">
             <ShieldAlert className="w-8 h-8" />
           </div>
@@ -267,7 +632,8 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
 
   return (
     <div className="py-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 animate-in fade-in">
-      
+      <ReviewDiagnosticPanel />
+
       {/* Page Header */}
       <div className="mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -286,7 +652,7 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
         <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
           <button
             type="button"
-            onClick={() => void fetchReviewQueue()}
+            onClick={() => void fetchReviewQueue({ force: true })}
             disabled={isLoadingQueue || isSubmittingReview}
             className="px-3 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
@@ -344,18 +710,46 @@ export const ReviewWorkflowPage: React.FC<ReviewWorkflowPageProps> = ({
         </div>
       </div>
 
-      {queueError && (
-        <div className="mb-6 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-          <span>تعذر تحديث قائمة المراجعة من قاعدة البيانات: {queueError}</span>
+      {queueError && queueItems.length > 0 && (
+        <div className="mb-6 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+            <span>تعذر تحديث قائمة المراجعة من قاعدة البيانات: {queueError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchReviewQueue({ force: true })}
+            disabled={isLoadingQueue}
+            className="px-3 py-1.5 rounded-xl bg-white border border-rose-200 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingQueue ? 'animate-spin' : ''}`} />
+            <span>إعادة المحاولة</span>
+          </button>
         </div>
       )}
 
       {/* Queue Table / Cards */}
-      {isLoadingQueue && queueItems.length === 0 ? (
+      {(isLoadingQueue || !hasCompletedFetch) && queueItems.length === 0 ? (
         <div className="bg-white rounded-3xl p-12 text-center border border-slate-200 shadow-sm max-w-lg mx-auto">
           <Loader2 className="w-8 h-8 text-amber-600 animate-spin mx-auto mb-3" />
           <p className="text-sm font-bold text-slate-700">جارٍ جلب الموارد قيد المراجعة من Supabase...</p>
+        </div>
+      ) : queueError && queueItems.length === 0 ? (
+        <div className="bg-white rounded-3xl p-10 text-center border border-rose-200 shadow-sm max-w-lg mx-auto">
+          <div className="w-16 h-16 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-4">
+            <AlertCircle className="w-8 h-8" />
+          </div>
+          <h3 className="text-lg font-bold text-slate-900 mb-2">تعذر تحميل قائمة المراجعة</h3>
+          <p className="text-xs text-rose-700 leading-relaxed mb-5">{queueError}</p>
+          <button
+            type="button"
+            onClick={() => void fetchReviewQueue({ force: true })}
+            disabled={isLoadingQueue}
+            className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${isLoadingQueue ? 'animate-spin' : ''}`} />
+            <span>إعادة المحاولة</span>
+          </button>
         </div>
       ) : queueItems.length === 0 ? (
         <div className="bg-white rounded-3xl p-12 text-center border border-slate-200 shadow-sm max-w-lg mx-auto">

@@ -26,6 +26,102 @@ const STORAGE_KEY_USERS = 'maktabat_aloloom_registered_users_v3';
 export const OFFICIAL_ADMIN_EMAIL = 'sciencelibrary8@gmail.com';
 export const FORBIDDEN_ADMIN_EMAIL = 'jawaher2023umkhaled@gmail.com';
 
+// Temporary in-memory [DIAG] store shared with ReviewWorkflowPage (never persisted, masks sensitive data)
+export interface DiagLogEntry {
+  id: number;
+  source: 'AuthContext' | 'ReviewWorkflowPage';
+  stage: string;
+  tMs: number;
+  timeIso: string;
+  details: Record<string, unknown>;
+}
+
+const MAX_DIAG_ENTRIES = 200;
+const diagLogBuffer: DiagLogEntry[] = [];
+let diagLogSeq = 0;
+const diagListeners = new Set<() => void>();
+
+const sanitizeDiagValue = (key: string, value: unknown): unknown => {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    if (
+      /access_?token|refresh_?token|apikey|password|secret|authorization|bearer|email/i.test(key) &&
+      !/^has[A-Z]/.test(key)
+    ) {
+      return '[REDACTED]';
+    }
+    if (/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(value)) {
+      return '[REDACTED_JWT]';
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, idx) => sanitizeDiagValue(String(idx), item));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = sanitizeDiagValue(k, v);
+    }
+    return out;
+  }
+  return value;
+};
+
+export const pushDiagLog = (
+  source: 'AuthContext' | 'ReviewWorkflowPage',
+  stage: string,
+  details?: Record<string, unknown>
+) => {
+  const tMs = typeof performance !== 'undefined' ? Math.round(performance.now()) : Date.now();
+  const safeDetails = sanitizeDiagValue('root', details ?? {}) as Record<string, unknown>;
+  const entry: DiagLogEntry = {
+    id: ++diagLogSeq,
+    source,
+    stage,
+    tMs,
+    timeIso: new Date().toISOString(),
+    details: safeDetails
+  };
+  diagLogBuffer.push(entry);
+  if (diagLogBuffer.length > MAX_DIAG_ENTRIES) {
+    diagLogBuffer.splice(0, diagLogBuffer.length - MAX_DIAG_ENTRIES);
+  }
+  console.info(`[DIAG][${source}][+${tMs}ms] ${stage}`, safeDetails);
+  diagListeners.forEach(listener => {
+    try {
+      listener();
+    } catch {
+      // Ignore diagnostic subscriber render errors
+    }
+  });
+};
+
+export const getDiagLogs = (): DiagLogEntry[] => [...diagLogBuffer];
+
+export const clearDiagLogs = () => {
+  diagLogBuffer.length = 0;
+  diagListeners.forEach(listener => {
+    try {
+      listener();
+    } catch {
+      // Ignore diagnostic subscriber render errors
+    }
+  });
+};
+
+export const subscribeDiagLogs = (listener: () => void): (() => void) => {
+  diagListeners.add(listener);
+  return () => {
+    diagListeners.delete(listener);
+  };
+};
+
+// Temporary diagnostic logger for live /review session trace (never logs access_token or secrets)
+const logAuthDiag = (stage: string, details?: Record<string, unknown>) => {
+  pushDiagLog('AuthContext', stage, details);
+};
+
 export const isAuthorizedAdmin = (email?: string | null): boolean => {
   if (!email) return false;
   const clean = email.trim().toLowerCase();
@@ -105,7 +201,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Resolve authoritative role strictly from OFFICIAL_ADMIN_EMAIL or Supabase public.user_roles.
   // Never reads user_metadata.role or localStorage. Fails closed to 'user'.
   const fetchAuthoritativeRole = useCallback(async (authUser: { id: string; email?: string | null }): Promise<UserRole> => {
+    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (isAuthorizedAdmin(authUser.email)) {
+      logAuthDiag('fetchAuthoritativeRole:result', {
+        userId: authUser.id,
+        source: 'official_admin_email',
+        role: 'administrator',
+        durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs)
+      });
       return 'administrator';
     }
 
@@ -117,18 +220,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .eq('role', 'reviewer')
         .maybeSingle();
 
+      const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs);
+
       if (error) {
         console.warn('تعذر التحقق من دور المراجع في public.user_roles:', error.message);
+        logAuthDiag('fetchAuthoritativeRole:error', {
+          userId: authUser.id,
+          source: 'user_roles',
+          resolvedRole: 'user',
+          errorCode: (error as { code?: string }).code ?? null,
+          errorMessage: error.message,
+          durationMs
+        });
         return 'user';
       }
 
       if (data && data.role === 'reviewer') {
+        logAuthDiag('fetchAuthoritativeRole:result', {
+          userId: authUser.id,
+          source: 'user_roles',
+          role: 'reviewer',
+          hasRow: true,
+          durationMs
+        });
         return 'reviewer';
       }
 
+      logAuthDiag('fetchAuthoritativeRole:result', {
+        userId: authUser.id,
+        source: 'user_roles',
+        role: 'user',
+        hasRow: false,
+        durationMs
+      });
       return 'user';
     } catch (err) {
       console.warn('خطأ غير متوقع أثناء قراءة صلاحية المستخدم من Supabase:', err);
+      logAuthDiag('fetchAuthoritativeRole:exception', {
+        userId: authUser.id,
+        resolvedRole: 'user',
+        error: err instanceof Error ? err.message : String(err)
+      });
       return 'user';
     }
   }, []);
@@ -181,10 +313,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       options?: { verifySessionWithServer?: boolean }
     ): Promise<UserProfile | null> => {
       let verifiedAuthUser = authUser;
+      logAuthDiag('syncVerifiedUser:start', {
+        seq,
+        activeSeq: authSeqRef.current,
+        authUserId: authUser.id,
+        verifySessionWithServer: Boolean(options?.verifySessionWithServer)
+      });
 
       if (options?.verifySessionWithServer) {
+        const getUserStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const { data: userData, error: userErr } = await supabase.auth.getUser();
-        if (!isMountedRef.current || seq !== authSeqRef.current) {
+        const getUserDurationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - getUserStart);
+        const aborted = !isMountedRef.current || seq !== authSeqRef.current;
+
+        logAuthDiag('syncVerifiedUser:getUser', {
+          seq,
+          activeSeq: authSeqRef.current,
+          ok: !userErr && Boolean(userData?.user),
+          getUserId: userData?.user?.id ?? null,
+          errorMessage: userErr?.message ?? null,
+          errorStatus: (userErr as { status?: number } | null)?.status ?? null,
+          durationMs: getUserDurationMs,
+          aborted
+        });
+
+        if (aborted) {
           return null;
         }
         if (userErr || !userData?.user) {
@@ -197,6 +350,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const verifiedRole = await fetchAuthoritativeRole(verifiedAuthUser);
       if (!isMountedRef.current || seq !== authSeqRef.current) {
+        logAuthDiag('syncVerifiedUser:aborted_after_role', {
+          seq,
+          activeSeq: authSeqRef.current,
+          isMounted: isMountedRef.current,
+          verifiedRole
+        });
         return null;
       }
 
@@ -209,6 +368,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (previousUserId !== profile.id || !isAuthorizedAdmin(profile.email)) {
         setAdminPreviewRole(null);
       }
+
+      logAuthDiag('syncVerifiedUser:apply_profile', {
+        seq,
+        previousUserId,
+        userId: profile.id,
+        verifiedRole,
+        computedRole: profile.role
+      });
 
       setUser(profile);
       setUsers(prev => {
@@ -226,10 +393,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Require active authentication check via Supabase on initialization and auth state transitions
   useEffect(() => {
     isMountedRef.current = true;
+    const pendingTimers = new Set<number>();
 
     async function checkSupabaseSession() {
       const seq = ++authSeqRef.current;
       setIsLoadingAuth(true);
+      logAuthDiag('checkSupabaseSession:start', { seq });
 
       try {
         // Clear any legacy or cached auth payloads; localStorage is never proof of authentication
@@ -237,8 +406,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.removeItem(STORAGE_KEY_AUTH);
 
         const { data: { session }, error } = await supabase.auth.getSession();
+        const stale = !isMountedRef.current || seq !== authSeqRef.current;
 
-        if (!isMountedRef.current || seq !== authSeqRef.current) {
+        logAuthDiag('checkSupabaseSession:getSession', {
+          seq,
+          activeSeq: authSeqRef.current,
+          hasSession: Boolean(session),
+          hasAccessToken: Boolean(session?.access_token),
+          sessionUserId: session?.user?.id ?? null,
+          errorMessage: error?.message ?? null,
+          abortedByStaleSeq: stale
+        });
+
+        if (stale) {
           return;
         }
 
@@ -253,11 +433,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       } catch (err) {
         console.error('Active authentication check error:', err);
+        logAuthDiag('checkSupabaseSession:exception', {
+          seq,
+          error: err instanceof Error ? err.message : String(err)
+        });
         if (isMountedRef.current && seq === authSeqRef.current) {
           clearAuthState();
         }
       } finally {
-        if (isMountedRef.current && seq === authSeqRef.current) {
+        const willClearLoading = isMountedRef.current && seq === authSeqRef.current;
+        logAuthDiag('checkSupabaseSession:finally', {
+          seq,
+          activeSeq: authSeqRef.current,
+          willSetIsLoadingAuthFalse: willClearLoading
+        });
+        if (willClearLoading) {
           setIsLoadingAuth(false);
         }
       }
@@ -267,12 +457,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     // Listen for auth state changes from Supabase
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      logAuthDiag('onAuthStateChange:event', {
+        event,
+        hasSession: Boolean(session),
+        hasAccessToken: Boolean(session?.access_token),
+        sessionUserId: session?.user?.id ?? null,
+        currentUserId: currentUserIdRef.current,
+        activeSeq: authSeqRef.current
+      });
+
       if (event === 'INITIAL_SESSION') {
+        logAuthDiag('onAuthStateChange:ignored_initial_session', {
+          hasSession: Boolean(session),
+          hasAccessToken: Boolean(session?.access_token)
+        });
         return;
       }
 
       if (event === 'SIGNED_OUT' || !session?.user || !session?.access_token) {
         authSeqRef.current += 1;
+        logAuthDiag('onAuthStateChange:clear_session', {
+          event,
+          newSeq: authSeqRef.current
+        });
         if (isMountedRef.current) {
           clearAuthState();
           setIsLoadingAuth(false);
@@ -283,6 +490,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const seq = ++authSeqRef.current;
       const isUserSwitch = currentUserIdRef.current !== session.user.id;
 
+      logAuthDiag('onAuthStateChange:schedule_sync', {
+        event,
+        seq,
+        isUserSwitch,
+        sessionUserId: session.user.id,
+        previousUserId: currentUserIdRef.current
+      });
+
       if (isMountedRef.current && isUserSwitch) {
         // Prevent showing a stale user or unverified privilege while resolving the new session's DB role
         currentUserIdRef.current = null;
@@ -291,25 +506,50 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsLoadingAuth(true);
       }
 
-      void (async () => {
-        try {
-          await syncVerifiedUser(session.user, seq, { verifySessionWithServer: true });
-        } catch (err) {
-          console.error('Auth state change resolution error:', err);
-          if (isMountedRef.current && seq === authSeqRef.current) {
-            clearAuthState();
-          }
-        } finally {
-          if (isMountedRef.current && seq === authSeqRef.current) {
-            setIsLoadingAuth(false);
-          }
+      const sessionUser = session.user;
+      // Defer Supabase auth/DB requests outside the synchronous onAuthStateChange callback
+      // so the Supabase client releases its internal auth lock first.
+      const timerId = window.setTimeout(() => {
+        pendingTimers.delete(timerId);
+        if (!isMountedRef.current || seq !== authSeqRef.current) {
+          logAuthDiag('onAuthStateChange:timer_skipped_stale', {
+            event,
+            seq,
+            activeSeq: authSeqRef.current,
+            isMounted: isMountedRef.current
+          });
+          return;
         }
-      })();
+        void (async () => {
+          try {
+            await syncVerifiedUser(sessionUser, seq, { verifySessionWithServer: true });
+          } catch (err) {
+            console.error('Auth state change resolution error:', err);
+            if (isMountedRef.current && seq === authSeqRef.current) {
+              clearAuthState();
+            }
+          } finally {
+            const willClearLoading = isMountedRef.current && seq === authSeqRef.current;
+            logAuthDiag('onAuthStateChange:timer_finally', {
+              event,
+              seq,
+              activeSeq: authSeqRef.current,
+              willSetIsLoadingAuthFalse: willClearLoading
+            });
+            if (willClearLoading) {
+              setIsLoadingAuth(false);
+            }
+          }
+        })();
+      }, 0);
+      pendingTimers.add(timerId);
     });
 
     return () => {
       isMountedRef.current = false;
       authSeqRef.current += 1;
+      pendingTimers.forEach(id => window.clearTimeout(id));
+      pendingTimers.clear();
       subscription.unsubscribe();
     };
   }, [clearAuthState, syncVerifiedUser]);
@@ -347,6 +587,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (data?.session?.access_token && data?.user) {
         const seq = ++authSeqRef.current;
+        logAuthDiag('login:session_obtained', {
+          seq,
+          hasAccessToken: Boolean(data.session.access_token),
+          userId: data.user.id
+        });
         if (currentUserIdRef.current !== data.user.id) {
           currentUserIdRef.current = null;
           setUser(null);
@@ -512,6 +757,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     user && isAuthorizedAdmin(user.email) && (adminPreviewRole === 'user' || adminPreviewRole === 'reviewer')
       ? adminPreviewRole
       : realTrustedRole;
+
+  useEffect(() => {
+    logAuthDiag('auth_snapshot', {
+      isLoadingAuth,
+      isAuthenticated: !!user,
+      userId: user?.id ?? null,
+      role: effectiveRole
+    });
+  }, [effectiveRole, isLoadingAuth, user?.id]);
 
   return (
     <AuthContext.Provider
