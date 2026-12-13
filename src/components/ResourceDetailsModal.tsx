@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { ResourceItem, isAdminRole, isResourceInteractive, isPdfResource, isPptxResource, isVideoResource } from '../types';
 import { useResources } from '../context/ResourceContext';
 import { useAuth } from '../context/AuthContext';
@@ -35,8 +35,142 @@ import {
   FileCode,
   Compass,
   ExternalLink,
-  Presentation
+  Presentation,
+  Loader2
 } from 'lucide-react';
+
+const getUnifiedResourceUrl = (resource: ResourceItem | null): string => {
+  if (!resource || typeof resource !== 'object') return '';
+  const candidates = [
+    resource.download_url,
+    resource.url,
+    resource.fileUrl,
+    resource.file_url
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return '';
+};
+
+const isHttpOrHttpsUrl = (url: string): boolean => {
+  const trimmed = url.trim().toLowerCase();
+  return trimmed.startsWith('http://') || trimmed.startsWith('https://');
+};
+
+const isImageAssetUrl = (url: string): boolean => {
+  const trimmed = url.trim();
+  return (
+    trimmed.startsWith('https://images.unsplash.com') ||
+    /\.(png|jpg|jpeg|gif|webp|svg)($|[?#])/i.test(trimmed)
+  );
+};
+
+const isHtmlHttpFileUrl = (url: string): boolean => {
+  const trimmed = url.trim();
+  if (!isHttpOrHttpsUrl(trimmed) || isImageAssetUrl(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const path = parsed.pathname.toLowerCase();
+    return path.endsWith('.html') || path.endsWith('.htm');
+  } catch {
+    const cleanPath = trimmed.split(/[?#]/)[0].toLowerCase();
+    return cleanPath.endsWith('.html') || cleanPath.endsWith('.htm');
+  }
+};
+
+const decodeDataHtmlUrl = (url: string): string | null => {
+  const trimmed = url.trim();
+  if (!/^data:text\/html/i.test(trimmed)) return null;
+
+  const commaIndex = trimmed.indexOf(',');
+  if (commaIndex === -1) return null;
+
+  const header = trimmed.slice(0, commaIndex).toLowerCase();
+  const payload = trimmed.slice(commaIndex + 1);
+
+  if (header.includes(';base64')) {
+    try {
+      const binary = atob(payload);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch {
+      try {
+        return decodeURIComponent(escape(atob(payload)));
+      } catch {
+        try {
+          return atob(payload);
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+
+  try {
+    return decodeURIComponent(payload);
+  } catch {
+    return payload;
+  }
+};
+
+const isRawHtmlString = (value: string): boolean => {
+  const trimmed = value.trim();
+  if (!trimmed || isHttpOrHttpsUrl(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.startsWith('<!doctype html') ||
+    lower.startsWith('<!doctype') ||
+    lower.startsWith('<html') ||
+    (trimmed.includes('</') &&
+      (lower.includes('<script') || lower.includes('<body') || lower.includes('<style')))
+  );
+};
+
+const looksLikeHtmlText = (text: string): boolean => {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.includes('<html') ||
+    lower.includes('<!doctype') ||
+    lower.includes('<script') ||
+    lower.includes('<div') ||
+    lower.includes('<body') ||
+    lower.includes('<style') ||
+    lower.includes('<canvas') ||
+    lower.includes('<svg') ||
+    /<[a-z][a-z0-9-]*(\s|>)/i.test(trimmed)
+  );
+};
+
+const resolveInlineHtmlContent = (resource: ResourceItem | null, fileUrl: string): string | null => {
+  if (!resource || typeof resource !== 'object') return null;
+
+  // 1. Direct HTML content property (htmlContent or html_content)
+  const directHtml = resource.htmlContent || resource.html_content;
+  if (typeof directHtml === 'string' && directHtml.trim().length > 0) {
+    return directHtml;
+  }
+
+  // 2. Decoded Data URL (data:text/html...)
+  const decodedDataHtml = decodeDataHtmlUrl(fileUrl);
+  if (typeof decodedDataHtml === 'string' && decodedDataHtml.trim().length > 0) {
+    return decodedDataHtml;
+  }
+
+  // 3. Raw HTML string stored directly in URL field
+  if (isRawHtmlString(fileUrl)) {
+    return fileUrl;
+  }
+
+  return null;
+};
 
 interface ResourceDetailsModalProps {
   resource: ResourceItem | null;
@@ -68,11 +202,37 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
   const [hoverRating, setHoverRating] = useState(0);
   const [showVersions, setShowVersions] = useState(false);
   const [showReviews, setShowReviews] = useState(false);
+  const [fetchedHtml, setFetchedHtml] = useState<string | null>(null);
+  const [fetchedHtmlKey, setFetchedHtmlKey] = useState<string>('');
+  const [isFetchingHtml, setIsFetchingHtml] = useState(false);
 
   const isPdf = useMemo(() => Boolean(resource && isPdfResource(resource)), [resource]);
   const isPptx = useMemo(() => Boolean(resource && isPptxResource(resource)), [resource]);
   const isVideo = useMemo(() => Boolean(resource && !isPdf && !isPptx && isVideoResource(resource)), [resource, isPdf, isPptx]);
-  const isInteractive = useMemo(() => Boolean(resource && !isPdf && !isPptx && !isVideo && isResourceInteractive(resource)), [resource, isPdf, isPptx, isVideo]);
+
+  const unifiedFileUrl = useMemo(() => getUnifiedResourceUrl(resource), [resource]);
+  const inlineHtml = useMemo(() => {
+    if (!resource || typeof resource !== 'object' || isPdf || isPptx || isVideo) return null;
+    return resolveInlineHtmlContent(resource, unifiedFileUrl);
+  }, [resource, isPdf, isPptx, isVideo, unifiedFileUrl]);
+
+  const isHtmlFileUrl = useMemo(() => {
+    if (!resource || typeof resource !== 'object' || isPdf || isPptx || isVideo) return false;
+    return isHtmlHttpFileUrl(unifiedFileUrl);
+  }, [resource, isPdf, isPptx, isVideo, unifiedFileUrl]);
+
+  const isInteractive = useMemo(
+    () =>
+      Boolean(
+        resource &&
+          !isPdf &&
+          !isPptx &&
+          !isVideo &&
+          (isResourceInteractive(resource) || Boolean(inlineHtml) || isHtmlFileUrl)
+      ),
+    [resource, isPdf, isPptx, isVideo, inlineHtml, isHtmlFileUrl]
+  );
+
   const videoResolved = useMemo(
     () => (resource && isVideo ? resolveVideoSource(resource, resource.videoSource) : null),
     [resource, isVideo]
@@ -107,35 +267,87 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
     return '';
   }, [resource, isPptx]);
 
+  const currentFetchKey =
+    isOpen && resource && isHtmlFileUrl && unifiedFileUrl
+      ? `${resource.id || ''}::${unifiedFileUrl}`
+      : '';
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    setFetchedHtml(null);
+    setFetchedHtmlKey('');
+    setIsFetchingHtml(false);
+
+    if (
+      !isOpen ||
+      !resource ||
+      typeof resource !== 'object' ||
+      isPdf ||
+      isPptx ||
+      isVideo ||
+      inlineHtml ||
+      !isHtmlFileUrl ||
+      !unifiedFileUrl
+    ) {
+      return () => {
+        controller.abort();
+      };
+    }
+
+    const targetKey = `${resource.id || ''}::${unifiedFileUrl}`;
+    setIsFetchingHtml(true);
+
+    fetch(unifiedFileUrl, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('application/json')) {
+          throw new Error('Unexpected JSON payload');
+        }
+        return res.text();
+      })
+      .then((text) => {
+        if (controller.signal.aborted) return;
+        if (text && looksLikeHtmlText(text)) {
+          setFetchedHtml(text);
+          setFetchedHtmlKey(targetKey);
+        }
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Network or CORS failure: fall back to iframe src={unifiedFileUrl} cleanly
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsFetchingHtml(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [isOpen, resource, isPdf, isPptx, isVideo, inlineHtml, isHtmlFileUrl, unifiedFileUrl]);
+
+  const activeFetchedHtml =
+    currentFetchKey && fetchedHtmlKey === currentFetchKey ? fetchedHtml : null;
+
   const previewHtml = useMemo(() => {
     if (!resource || typeof resource !== 'object' || isPdf || isPptx || isVideo) return null;
 
-    const directHtml = resource.htmlContent || resource.html_content;
-    if (directHtml && typeof directHtml === 'string' && directHtml.trim().length > 0) return directHtml;
+    // 1, 2, 3: htmlContent/html_content, decoded data:text/html URL, or raw HTML string
+    if (inlineHtml) return inlineHtml;
 
-    const fileUrl = resource.fileUrl || resource.file_url || resource.url || '';
-    if (fileUrl.startsWith('data:text/html;charset=utf-8,')) {
-      try {
-        return decodeURIComponent(fileUrl.replace('data:text/html;charset=utf-8,', ''));
-      } catch {
-        return fileUrl;
-      }
-    }
-    if (fileUrl.startsWith('data:text/html;base64,')) {
-      try {
-        return decodeURIComponent(escape(atob(fileUrl.replace('data:text/html;base64,', ''))));
-      } catch {
-        try {
-          return atob(fileUrl.replace('data:text/html;base64,', ''));
-        } catch {
-          return null;
-        }
-      }
-    }
-    if (fileUrl.trim().startsWith('<!DOCTYPE html') || fileUrl.trim().startsWith('<html') || (fileUrl.includes('</') && fileUrl.includes('<script'))) {
-      return fileUrl;
-    }
+    // 4: Fetched HTML content from HTTP(S) .html/.htm URL (e.g. Supabase Storage)
+    if (activeFetchedHtml) return activeFetchedHtml;
 
+    // Never substitute built-in/generated simulations when the resource is a valid .html/.htm file URL
+    if (isHtmlFileUrl) return null;
+
+    // 5: Built-in or generated simulation for non-HTML interactive resources
     const builtin = getSimulationContent(resource);
     if (builtin) return builtin;
 
@@ -143,7 +355,17 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
       return generateInteractiveSimulationShell(resource);
     }
     return null;
-  }, [resource, isInteractive, isPdf, isPptx, isVideo]);
+  }, [resource, isInteractive, isPdf, isPptx, isVideo, inlineHtml, activeFetchedHtml, isHtmlFileUrl]);
+
+  const previewSrc = useMemo(() => {
+    if (previewHtml) return undefined;
+    if (!resource || typeof resource !== 'object' || isPdf || isPptx || isVideo) return undefined;
+    if (isHtmlFileUrl && unifiedFileUrl) return unifiedFileUrl;
+    if (unifiedFileUrl && isHttpOrHttpsUrl(unifiedFileUrl) && !isImageAssetUrl(unifiedFileUrl)) {
+      return unifiedFileUrl;
+    }
+    return undefined;
+  }, [previewHtml, resource, isPdf, isPptx, isVideo, isHtmlFileUrl, unifiedFileUrl]);
 
   // Safe early exit if modal is not open, AFTER all hooks have executed
   if (!isOpen) {
@@ -560,13 +782,20 @@ export const ResourceDetailsModal: React.FC<ResourceDetailsModalProps> = ({
               ) : isInteractive ? (
                 <div className="space-y-3">
                   <div className="relative rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 h-72 sm:h-84 shadow-inner">
-                    <iframe
-                      srcDoc={previewHtml || undefined}
-                      src={!previewHtml && resource?.fileUrl && resource.fileUrl.startsWith('http') && !resource.fileUrl.startsWith('https://images.unsplash.com') ? resource.fileUrl : undefined}
-                      title={safeTitle}
-                      className="w-full h-full border-none bg-slate-950"
-                      sandbox="allow-scripts allow-forms allow-popups"
-                    />
+                    {isFetchingHtml && !previewHtml ? (
+                      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-950 text-white">
+                        <Loader2 className="w-7 h-7 text-sky-400 animate-spin mb-2" />
+                        <p className="text-xs font-semibold text-slate-300">جارٍ تحميل معاينة المورد التفاعلي...</p>
+                      </div>
+                    ) : (
+                      <iframe
+                        key={`${safeId}:${previewHtml ? 'doc' : previewSrc || 'empty'}`}
+                        {...(previewHtml ? { srcDoc: previewHtml } : previewSrc ? { src: previewSrc } : {})}
+                        title={safeTitle}
+                        className="w-full h-full border-none bg-slate-950"
+                        sandbox="allow-scripts allow-forms allow-popups"
+                      />
+                    )}
                     <div className="absolute top-2.5 right-2.5 flex items-center gap-2">
                       <span className="px-2.5 py-1 rounded-full bg-slate-900/90 border border-emerald-500/40 text-emerald-400 text-[10px] font-bold flex items-center gap-1 shadow-md">
                         <ShieldCheck className="w-3 h-3 text-emerald-400" />
